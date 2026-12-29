@@ -5,6 +5,8 @@ import json
 import datetime
 from typing import Any, Dict, List, Optional, Union
 
+from garmin_mcp.local_time import read_timezone
+
 # The garmin_client will be set by the main file
 garmin_client = None
 
@@ -13,6 +15,291 @@ def configure(client):
     """Configure the module with the Garmin client instance"""
     global garmin_client
     garmin_client = client
+
+
+_LIFESTYLE_MAX_DAYS = 90
+
+
+def _lifestyle_entry(log: Dict[str, Any]) -> Dict[str, Any]:
+    """One behaviour as name/category, plus amounts actually logged."""
+    entry: Dict[str, Any] = {"name": log.get("name"), "category": log.get("category")}
+    amounts = {
+        d.get("subTypeName"): d["amount"]
+        for d in log.get("details") or []
+        if isinstance(d, dict) and d.get("amount")
+    }
+    if amounts:
+        entry["amounts"] = amounts
+    return entry
+
+
+def _compact_lifestyle_day(
+    data: Any, include_no: bool = False
+) -> Optional[Dict[str, Any]]:
+    """Reduce a dailyLog response to the YES (and optionally NO) behaviours.
+
+    Garmin returns every tracked behaviour each day; ``logStatus`` is YES or
+    NO once the day is filled in and missing before that (quantity
+    behaviours then carry only the sub-type catalogue, no amounts).
+    Returns None when nothing was logged that day.
+    """
+    logs = data.get("dailyLogsReport") if isinstance(data, dict) else None
+    logs = [log for log in logs or [] if isinstance(log, dict)]
+    yes = [_lifestyle_entry(log) for log in logs if log.get("logStatus") == "YES"]
+    no = [log.get("name") for log in logs if log.get("logStatus") == "NO"]
+    if not yes and not no:
+        return None
+    day: Dict[str, Any] = {"yes": yes}
+    if include_no:
+        day["no"] = no
+    return day
+
+
+def _as_snapshot_list(payload: Any) -> List[Dict[str, Any]]:
+    """Normalize training-readiness payloads to a list of dicts."""
+    if isinstance(payload, list):
+        return [item for item in payload if isinstance(item, dict)]
+    if isinstance(payload, dict):
+        return [payload] if payload else []
+    return []
+
+
+def _recovery_state(remaining_hours: Optional[float], phrase: Any) -> str:
+    """Derive the recovery state from the remaining hours, falling back to the change phrase."""
+    if remaining_hours is None:
+        return "recovered" if phrase == "REACHED_ZERO" else "unknown"
+    if remaining_hours <= 0:
+        return "recovered"
+    if remaining_hours <= 6:
+        return "nearly_recovered"
+    if remaining_hours <= 24:
+        return "recovering"
+    return "not_recovered"
+
+
+def _hours_from_recovery_minutes(minutes: Any, phrase: Any = None) -> Optional[float]:
+    """Convert Garmin recovery minutes to hours.
+
+    ``recoveryTime`` is the live countdown; ``recoveryTimeChangePhrase`` can be
+    stale after a workout, so it is only a fallback when no value is present.
+    """
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+        return 0.0 if phrase == "REACHED_ZERO" else None
+    if minutes < 0:
+        return None
+    return round(float(minutes) / 60.0, 1)
+
+
+def _recovery_from_readiness(payload: Any, source: str) -> Optional[Dict[str, Any]]:
+    """Build a recovery-time payload from training-readiness snapshots."""
+    snapshots = _as_snapshot_list(payload)
+    if not snapshots:
+        return None
+    latest = max(
+        snapshots,
+        key=lambda item: str(item.get("timestampLocal") or item.get("timestamp") or ""),
+    )
+    phrase = latest.get("recoveryTimeChangePhrase")
+    hours = _hours_from_recovery_minutes(latest.get("recoveryTime"), phrase)
+    if hours is None:
+        return None
+    score = latest.get("score")
+    if score is None:
+        score = latest.get("readinessScore")
+    curated = {
+        "remaining_hours": hours,
+        "remaining_hours_at_snapshot": hours,
+        "value_type": "snapshot",
+        "as_of": latest.get("timestampLocal") or latest.get("timestamp"),
+        "recovery_score": score,
+        "state": _recovery_state(hours, phrase),
+        "source": source,
+        "date": latest.get("calendarDate"),
+        "timestamp": latest.get("timestampLocal") or latest.get("timestamp"),
+        "change_phrase": phrase,
+        "level": latest.get("level") or latest.get("readinessLevel"),
+    }
+    return {key: value for key, value in curated.items() if value is not None}
+
+
+def _curate_training_readiness(r: Dict[str, Any]) -> Dict[str, Any]:
+    """Curate one training-readiness snapshot.
+
+    Shared by get_training_readiness and get_morning_training_readiness:
+    garminconnect's get_morning_training_readiness returns one entry of the
+    same payload (the AFTER_WAKEUP_RESET snapshot), not a different shape.
+    """
+    entry = {
+        "date": r.get('calendarDate'),
+        "timestamp": r.get('timestampLocal'),
+        "context": r.get('inputContext'),
+
+        # Overall readiness
+        "level": r.get('level'),
+        "score": r.get('score'),
+        "feedback": r.get('feedbackShort'),
+
+        # Contributing factors
+        "sleep_score": r.get('sleepScore'),
+        "sleep_factor_percent": r.get('sleepScoreFactorPercent'),
+        "sleep_factor_feedback": r.get('sleepScoreFactorFeedback'),
+
+        "recovery_time_hours": _hours_from_recovery_minutes(
+            r.get('recoveryTime'), r.get('recoveryTimeChangePhrase')
+        ),
+        "recovery_factor_percent": r.get('recoveryTimeFactorPercent'),
+        "recovery_factor_feedback": r.get('recoveryTimeFactorFeedback'),
+
+        "training_load_factor_percent": r.get('acwrFactorPercent'),
+        "training_load_feedback": r.get('acwrFactorFeedback'),
+        "acute_load": r.get('acuteLoad'),
+
+        "hrv_factor_percent": r.get('hrvFactorPercent'),
+        "hrv_factor_feedback": r.get('hrvFactorFeedback'),
+        "hrv_weekly_avg": r.get('hrvWeeklyAverage'),
+
+        "stress_history_factor_percent": r.get('stressHistoryFactorPercent'),
+        "stress_history_feedback": r.get('stressHistoryFactorFeedback'),
+
+        "sleep_history_factor_percent": r.get('sleepHistoryFactorPercent'),
+        "sleep_history_feedback": r.get('sleepHistoryFactorFeedback'),
+    }
+    # Remove None values
+    return {k: v for k, v in entry.items() if v is not None}
+
+
+def _activity_end_utc(activity: Dict[str, Any]) -> Optional[datetime.datetime]:
+    """Estimate activity end time from list-search fields."""
+    begin = activity.get("beginTimestamp")
+    duration = activity.get("duration") or activity.get("elapsedDuration") or 0
+    try:
+        duration_s = float(duration)
+    except (TypeError, ValueError):
+        duration_s = 0.0
+    if isinstance(begin, (int, float)) and not isinstance(begin, bool) and begin > 0:
+        start = datetime.datetime.fromtimestamp(begin / 1000.0, tz=datetime.timezone.utc)
+        return start + datetime.timedelta(seconds=duration_s)
+    return None
+
+
+def _recovery_from_recent_activities(
+    client: Any, now: datetime.datetime,
+    source_errors: Optional[List[Dict[str, str]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Decay activity-assigned recoveryTime when Training Readiness is absent."""
+    get_activities = getattr(client, "get_activities", None)
+    if not callable(get_activities):
+        return None
+    try:
+        items = get_activities(0, 20)
+    except Exception as e:
+        if source_errors is not None:
+            source_errors.append({"source": "get_activities", "error": str(e)})
+        return None
+    if not isinstance(items, list):
+        return None
+
+    best: Optional[Dict[str, Any]] = None
+    best_end: Optional[datetime.datetime] = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        recovery = item.get("recoveryTime")
+        if isinstance(recovery, bool) or not isinstance(recovery, (int, float)):
+            continue
+        end = _activity_end_utc(item)
+        if end is None:
+            continue
+        elapsed_min = max(0.0, (now - end).total_seconds() / 60.0)
+        remaining_hours = round(max(0.0, float(recovery) - elapsed_min) / 60.0, 1)
+        if best_end is None or end > best_end:
+            best_end = end
+            best = {
+                "remaining_hours": remaining_hours,
+                "recovery_score": None,
+                "state": _recovery_state(remaining_hours, None),
+                "source": "recent_activity",
+                "value_type": "estimate",
+                "as_of": now.isoformat(),
+                "activity_id": item.get("activityId"),
+                "activity_name": item.get("activityName"),
+            }
+    if best is None:
+        return None
+    return {key: value for key, value in best.items() if value is not None}
+
+
+def _safe_call(
+    fn: Any, *args: Any, source: str,
+    source_errors: List[Dict[str, str]],
+) -> Any:
+    if not callable(fn):
+        return None
+    try:
+        return fn(*args)
+    except Exception as e:
+        source_errors.append({"source": source, "error": str(e)})
+        return None
+
+
+def _collect_recovery_time(
+    client: Any, date_str: str, now: Optional[datetime.datetime] = None
+) -> Dict[str, Any]:
+    """Resolve daily recovery-time remaining from readiness, then activities."""
+    source_errors: List[Dict[str, str]] = []
+    readiness = _safe_call(
+        getattr(client, "get_training_readiness", None), date_str,
+        source="get_training_readiness", source_errors=source_errors,
+    )
+    curated = _recovery_from_readiness(readiness, "training_readiness")
+    if curated:
+        curated.setdefault("date", date_str)
+        return curated
+
+    morning = _safe_call(
+        getattr(client, "get_morning_training_readiness", None), date_str,
+        source="get_morning_training_readiness", source_errors=source_errors,
+    )
+    curated = _recovery_from_readiness(morning, "morning_training_readiness")
+    if curated:
+        curated.setdefault("date", date_str)
+        if source_errors:
+            curated["source_errors"] = source_errors
+        return curated
+
+    if now is None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+    # The tool's default date is the user's local today. A current estimate from
+    # recent activities cannot establish the recovery clock on another day.
+    is_today = date_str == now.astimezone(read_timezone()).date().isoformat()
+    if is_today:
+        curated = _recovery_from_recent_activities(client, now, source_errors)
+        if curated:
+            curated.setdefault("date", date_str)
+            if source_errors:
+                curated["source_errors"] = source_errors
+            return curated
+
+    if source_errors:
+        raise RuntimeError("; ".join(
+            f"{error['source']}: {error['error']}" for error in source_errors
+        ))
+
+    return {
+        "remaining_hours": None,
+        "recovery_score": None,
+        "state": "unavailable",
+        "date": date_str,
+        "message": (
+            "No Training Readiness recovery snapshot found for this date. "
+            "The activity-based recovery estimate is only available for today."
+        ) if not is_today else (
+            "No recovery time remaining found for this date. Training Readiness "
+            "snapshots were empty and recent activities did not include recoveryTime. "
+            "Some devices (for example Forerunner 255) show recovery on-device without "
+            "publishing a Connect Training Readiness feed."
+        ),
+    }
 
 
 def _extract_sleep_summary(sleep_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -24,7 +311,7 @@ def _extract_sleep_summary(sleep_data: Dict[str, Any]) -> Dict[str, Any]:
     summary: Dict[str, Any] = {}
 
     # Extract data from dailySleepDTO if available
-    daily_sleep = sleep_data.get('dailySleepDTO', {})
+    daily_sleep = sleep_data.get('dailySleepDTO') or {}
     if daily_sleep:
         # Sleep duration and timing
         summary['sleep_seconds'] = daily_sleep.get('sleepTimeSeconds')
@@ -48,17 +335,23 @@ def _extract_sleep_summary(sleep_data: Dict[str, Any]) -> Dict[str, Any]:
 
         # Sleep disruptions
         summary['awake_count'] = daily_sleep.get('awakeCount')
-        summary['restless_moments_count'] = daily_sleep.get('restlessMomentsCount')
 
         # Average physiological metrics
         summary['avg_sleep_stress'] = daily_sleep.get('avgSleepStress')
-        summary['resting_heart_rate_bpm'] = daily_sleep.get('restingHeartRate')
+
+    # Accept top-level physiological metrics while retaining the nested shape.
+    summary['restless_moments_count'] = sleep_data.get(
+        'restlessMomentsCount', daily_sleep.get('restlessMomentsCount')
+    )
+    summary['resting_heart_rate_bpm'] = sleep_data.get(
+        'restingHeartRate', daily_sleep.get('restingHeartRate')
+    )
 
     # Extract SpO2 summary if available
     spo2_summary = sleep_data.get('wellnessSpO2SleepSummaryDTO', {})
     if spo2_summary:
-        summary['avg_spo2_percent'] = spo2_summary.get('averageSpo2')
-        summary['lowest_spo2_percent'] = spo2_summary.get('lowestSpo2')
+        summary['avg_spo2_percent'] = spo2_summary.get('averageSPO2', spo2_summary.get('averageSpo2'))
+        summary['lowest_spo2_percent'] = spo2_summary.get('lowestSPO2', spo2_summary.get('lowestSpo2'))
 
     # Add HRV data if available at top level
     if 'avgOvernightHrv' in sleep_data:
@@ -210,16 +503,15 @@ def _body_comp_gate_failure(xs: List[float]) -> Optional[str]:
     leverages = [1 / n + (x - mean_x) ** 2 / sxx for x in xs]
     total_leverage = sum(leverages)  # == 2 for a 2-parameter fit
 
-    # Cluster readings whose day-offsets sit within 2 days of a neighbor.
-    order = sorted(range(n), key=lambda i: xs[i])
-    clusters: List[List[int]] = []
-    for idx in order:
-        if clusters and xs[idx] - xs[clusters[-1][-1]] <= 2:
-            clusters[-1].append(idx)
-        else:
-            clusters.append([idx])
-
-    max_cluster_leverage = max(sum(leverages[i] for i in c) for c in clusters)
+    # A cluster is every reading within 2 days of the cluster's first
+    # (earliest) reading, tried from each reading in turn. Anchoring to the
+    # first reading rather than chaining neighbor-to-neighbor keeps regular
+    # daily or every-other-day weigh-ins from merging into one cluster that
+    # spans the whole window.
+    max_cluster_leverage = max(
+        sum(lev for x, lev in zip(xs, leverages) if 0 <= x - anchor <= 2)
+        for anchor in xs
+    )
     if max_cluster_leverage > total_leverage / 2:
         return (
             f"a single cluster of readings within 48h of each other accounts for "
@@ -262,8 +554,8 @@ def register_tools(app):
                 "total_steps": stats.get('totalSteps'),
                 "daily_step_goal": stats.get('dailyStepGoal'),
                 "distance_meters": stats.get('totalDistanceMeters'),
-                "floors_ascended": round(stats.get('floorsAscended', 0), 1) if stats.get('floorsAscended') else None,
-                "floors_descended": round(stats.get('floorsDescended', 0), 1) if stats.get('floorsDescended') else None,
+                "floors_ascended": round(stats['floorsAscended'], 1) if stats.get('floorsAscended') is not None else None,
+                "floors_descended": round(stats['floorsDescended'], 1) if stats.get('floorsDescended') is not None else None,
 
                 # Calories
                 "total_calories": stats.get('totalKilocalories'),
@@ -337,6 +629,9 @@ def register_tools(app):
         and null values rather than zeros, so a missing day never silently
         enters an average as zero.
 
+        The current date is determined by GARMIN_TZ if set, otherwise by the
+        server's local time zone.
+
         Maximum range: 28 days per call (Garmin's own limit for this endpoint).
 
         Args:
@@ -372,7 +667,7 @@ def register_tools(app):
             for entry in (steps_resp or {}).get("values") or []
         }
 
-        today = datetime.date.today().isoformat()
+        today = datetime.datetime.now(read_timezone()).date().isoformat()
         daily = []
         current = start
         while current <= end:
@@ -465,21 +760,24 @@ def register_tools(app):
         carry little caloric weight, unlike true lean tissue), which biases
         the fat-free-mass term; see assumptions.note.
 
-        Exclusions applied automatically, matching get_nutrition_summary_between_dates
-        and get_stats_range:
-        - Intake: days with no logged food (item_count 0) are excluded from
-          the mean, not counted as zero. Days with a low but nonzero
-          item_count remain included (excluding them requires judgment this
+        Exclusions applied automatically:
+        - Intake: the current (partial) day, future days, and days with no
+          logged food (item_count 0) are excluded from the mean, not counted
+          as zero. Days with a low but nonzero item_count remain included (excluding them requires judgment this
           tool doesn't make unilaterally) but are called out in
           low_item_count_dates so low-confidence days are visible rather than
           silently blended into the mean. A window with many such days (or
           many item_count-0 days) biases composition_derived_tdee downward --
           check days_excluded_unlogged and low_item_count_dates before
           comparing two windows against each other.
-        - Expenditure: days with no device data, and the current (partial)
-          day, are excluded from the mean.
+        - Expenditure: days with no device data, the current (partial) day,
+          and future days are excluded from the mean. days_excluded includes
+          days_excluded_future, which is also reported separately.
         - Body composition: only scale readings with both weight and body-fat
           percentage are used (skips weight-only manual entries).
+
+        The current date is determined by GARMIN_TZ if set, otherwise by the
+        server's local time zone.
 
         Needs at least 2 qualifying body-composition readings to derive a
         trend, and to pass the span/leverage gate above to derive a TDEE from
@@ -515,11 +813,12 @@ def register_tools(app):
         except Exception as e:
             return f"Error retrieving energy balance data: {str(e)}"
 
-        today = datetime.date.today().isoformat()
+        today_date = datetime.datetime.now(read_timezone()).date()
+        today = today_date.isoformat()
 
         logged_days = [
             (date_str, v["calories"]) for date_str, v in intake_by_date.items()
-            if v.get("item_count", 0) > 0 and v.get("calories") is not None
+            if date_str < today and v.get("item_count", 0) > 0 and v.get("calories") is not None
         ]
         intake_days_included = len(logged_days)
         mean_intake = (
@@ -527,12 +826,14 @@ def register_tools(app):
         )
         low_item_count_dates = sorted(
             date_str for date_str, v in intake_by_date.items()
-            if 0 < v.get("item_count", 0) < LOW_ITEM_COUNT_THRESHOLD
+            if date_str < today and 0 < v.get("item_count", 0) < LOW_ITEM_COUNT_THRESHOLD
         )
+        partial_intake_days = int(start <= today_date <= end)
+        future_days = max(0, (end - max(start, today_date + datetime.timedelta(days=1))).days + 1)
 
         expenditure_values = [
             v["totalCalories"] for date_str, v in expenditure_by_date.items()
-            if date_str != today and v.get("totalCalories") is not None
+            if date_str < today and v.get("totalCalories") is not None
         ]
         expenditure_days_included = len(expenditure_values)
         mean_expenditure = (
@@ -556,13 +857,16 @@ def register_tools(app):
             "intake": {
                 "mean_calories_per_day": round(mean_intake, 1) if mean_intake is not None else None,
                 "days_included": intake_days_included,
-                "days_excluded_unlogged": days_requested - intake_days_included,
+                "days_excluded_unlogged": days_requested - intake_days_included - partial_intake_days - future_days,
+                "days_excluded_partial": partial_intake_days,
+                "days_excluded_future": future_days,
                 "low_item_count_dates": low_item_count_dates,
             },
             "expenditure_garmin": {
                 "mean_total_calories_per_day": round(mean_expenditure, 1) if mean_expenditure is not None else None,
                 "days_included": expenditure_days_included,
                 "days_excluded": days_requested - expenditure_days_included,
+                "days_excluded_future": future_days,
             },
         }
 
@@ -701,7 +1005,7 @@ def register_tools(app):
             return f"Error retrieving user summary: {str(e)}"
 
     @app.tool()
-    async def get_body_composition(start_date: str, end_date: str = None) -> str:
+    async def get_body_composition(start_date: str, end_date: Optional[str] = None) -> str:
         """Get body composition data for a single date or date range
 
         Args:
@@ -784,49 +1088,12 @@ def register_tools(app):
             date: Date in YYYY-MM-DD format
         """
         try:
-            readiness_list = garmin_client.get_training_readiness(date)
+            readiness_list = _as_snapshot_list(garmin_client.get_training_readiness(date))
             if not readiness_list:
                 return f"No training readiness data found for {date}"
 
             # Curate each readiness entry (usually 1-2 per day)
-            curated = []
-            for r in readiness_list:
-                entry = {
-                    "date": r.get('calendarDate'),
-                    "timestamp": r.get('timestampLocal'),
-                    "context": r.get('inputContext'),
-
-                    # Overall readiness
-                    "level": r.get('level'),
-                    "score": r.get('score'),
-                    "feedback": r.get('feedbackShort'),
-
-                    # Contributing factors
-                    "sleep_score": r.get('sleepScore'),
-                    "sleep_factor_percent": r.get('sleepScoreFactorPercent'),
-                    "sleep_factor_feedback": r.get('sleepScoreFactorFeedback'),
-
-                    "recovery_time_hours": round(r.get('recoveryTime', 0) / 60, 1) if r.get('recoveryTime') else None,
-                    "recovery_factor_percent": r.get('recoveryTimeFactorPercent'),
-                    "recovery_factor_feedback": r.get('recoveryTimeFactorFeedback'),
-
-                    "training_load_factor_percent": r.get('acwrFactorPercent'),
-                    "training_load_feedback": r.get('acwrFactorFeedback'),
-                    "acute_load": r.get('acuteLoad'),
-
-                    "hrv_factor_percent": r.get('hrvFactorPercent'),
-                    "hrv_factor_feedback": r.get('hrvFactorFeedback'),
-                    "hrv_weekly_avg": r.get('hrvWeeklyAverage'),
-
-                    "stress_history_factor_percent": r.get('stressHistoryFactorPercent'),
-                    "stress_history_feedback": r.get('stressHistoryFactorFeedback'),
-
-                    "sleep_history_factor_percent": r.get('sleepHistoryFactorPercent'),
-                    "sleep_history_feedback": r.get('sleepHistoryFactorFeedback'),
-                }
-                # Remove None values
-                entry = {k: v for k, v in entry.items() if v is not None}
-                curated.append(entry)
+            curated = [_curate_training_readiness(r) for r in readiness_list]
 
             return json.dumps(curated, indent=2)
         except Exception as e:
@@ -858,13 +1125,16 @@ def register_tools(app):
                 }
 
                 for event in (day.get('bodyBatteryActivityEvent') or []):
-                    entry["events"].append({
+                    curated_event = {
                         "type": event.get('eventType'),
                         "start_time": event.get('eventStartTimeGmt'),
-                        "duration_minutes": round(event.get('durationInMilliseconds', 0) / 60000, 1),
                         "body_battery_impact": event.get('bodyBatteryImpact'),
                         "feedback": event.get('shortFeedback'),
-                    })
+                    }
+                    duration = event.get('durationInMilliseconds')
+                    if duration is not None:
+                        curated_event['duration_minutes'] = round(duration / 60000, 1)
+                    entry["events"].append(curated_event)
 
                 # Add dynamic feedback if present
                 feedback = day.get('bodyBatteryDynamicFeedbackEvent', {})
@@ -988,7 +1258,17 @@ def register_tools(app):
             # Calculate average from time-series if available
             hr_values = hr_data.get('heartRateValues', [])
             if hr_values:
-                valid_values = [v[1] for v in hr_values if v[1] and v[1] > 0]
+                valid_values = [
+                    sample[1]
+                    for sample in hr_values
+                    if (
+                        isinstance(sample, (list, tuple))
+                        and len(sample) > 1
+                        and isinstance(sample[1], (int, float))
+                        and not isinstance(sample[1], bool)
+                        and sample[1] > 0
+                    )
+                ]
                 if valid_values:
                     summary["avg_heart_rate_bpm"] = round(sum(valid_values) / len(valid_values), 1)
                     summary["data_points_count"] = len(valid_values)
@@ -1069,6 +1349,8 @@ def register_tools(app):
         Note: Garmin Connect does not expose a native range endpoint for sleep, so
         this makes one request per night internally. Recommended range: up to a
         few weeks for quick checks. Maximum: 90 nights per call.
+        Empty nights are skipped; a failed request stops the range and returns
+        an error identifying the failed date.
 
         Args:
             start_date: Start date in YYYY-MM-DD format
@@ -1098,8 +1380,8 @@ def register_tools(app):
                     entry.update(_extract_sleep_summary(sleep_data))
                     if len(entry) > 1:  # has more than just date
                         nights.append(entry)
-            except Exception:
-                pass  # skip nights with no data / transient errors
+            except Exception as e:
+                return f"Error retrieving sleep data for {date_str}: {str(e)}"
             current += datetime.timedelta(days=1)
 
         if not nights:
@@ -1312,6 +1594,59 @@ def register_tools(app):
             return f"Error retrieving lifestyle logging data: {str(e)}"
 
     @app.tool()
+    async def get_lifestyle_logging_range(
+        start_date: str, end_date: str, include_no: bool = False
+    ) -> str:
+        """Get compact lifestyle logging entries for a date range
+
+        Garmin Connect has no range endpoint for this, so one request per day
+        is made internally; at most 90 days per call. A failed request stops
+        the range and returns an error identifying the failed date.
+        Each day lists only the behaviours marked YES (with drink amounts for
+        quantity behaviours such as caffeine and alcohol). Days the user has
+        not filled in are listed under ``not_logged`` instead.
+
+        Args:
+            start_date: First date in YYYY-MM-DD format
+            end_date: Last date in YYYY-MM-DD format (inclusive)
+            include_no: Also list behaviours explicitly marked NO per day
+        """
+        try:
+            start = datetime.date.fromisoformat(start_date)
+            end = datetime.date.fromisoformat(end_date)
+        except (TypeError, ValueError):
+            return "Error: start_date and end_date must be dates in YYYY-MM-DD format"
+        if end < start:
+            return "Error: end_date must not be before start_date"
+        span = (end - start).days + 1
+        if span > _LIFESTYLE_MAX_DAYS:
+            return f"Error: range is {span} days, at most {_LIFESTYLE_MAX_DAYS} days per request"
+
+        days: List[Dict[str, Any]] = []
+        not_logged: List[str] = []
+        for offset in range(span):
+            date = (start + datetime.timedelta(days=offset)).isoformat()
+            try:
+                data = garmin_client.get_lifestyle_logging_data(date)
+                day = _compact_lifestyle_day(data, include_no)
+            except Exception as e:
+                return f"Error retrieving lifestyle logging data for {date}: {str(e)}"
+            if day is None:
+                not_logged.append(date)
+            else:
+                days.append({"date": date, **day})
+        return json.dumps(
+            {
+                "start_date": start.isoformat(),
+                "end_date": end.isoformat(),
+                "days": days,
+                "not_logged": not_logged,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    @app.tool()
     async def get_weekly_steps(end_date: str, weeks: int = 4) -> str:
         """Get weekly step data aggregates
 
@@ -1405,7 +1740,10 @@ def register_tools(app):
         """Get weekly intensity minutes data aggregates
 
         Returns weekly intensity minutes (moderate and vigorous) for the specified
-        number of weeks ending at end_date.
+        number of weeks ending at end_date. total_minutes counts each vigorous
+        minute twice (moderate + 2 x vigorous), as Garmin does, so it is the
+        figure to compare against weekly_goal; moderate_minutes and
+        vigorous_minutes are the raw, unweighted minutes.
 
         Args:
             end_date: End date in YYYY-MM-DD format
@@ -1435,7 +1773,7 @@ def register_tools(app):
                 # Calculate total intensity minutes (vigorous counts double per WHO guidelines)
                 moderate = week.get("moderateValue") or 0
                 vigorous = week.get("vigorousValue") or 0
-                week_entry["total_minutes"] = moderate + vigorous
+                week_entry["total_minutes"] = moderate + 2 * vigorous
 
                 # Remove None values
                 week_entry = {k: v for k, v in week_entry.items() if v is not None}
@@ -1462,6 +1800,8 @@ def register_tools(app):
 
         Returns the morning training readiness assessment, which evaluates
         recovery status and readiness to train based on overnight metrics.
+        Fields match one get_training_readiness entry (the snapshot taken
+        right after waking).
 
         Args:
             date: Date in YYYY-MM-DD format
@@ -1471,30 +1811,43 @@ def register_tools(app):
             if not readiness:
                 return f"No morning training readiness data found for {date}"
 
-            # Curate the morning training readiness data
-            curated = {
-                "date": date,
-                "readiness_score": readiness.get('readinessScore'),
-                "readiness_level": readiness.get('readinessLevel'),
-                "recovery_time_hours": round(readiness.get('recoveryTime', 0) / 60, 1) if readiness.get('recoveryTime') is not None else None,
-                "hrv_status": readiness.get('hrvStatus'),
-                "sleep_quality": readiness.get('sleepQuality'),
-                "sleep_score": readiness.get('sleepScore'),
-                "resting_heart_rate_bpm": readiness.get('restingHeartRate'),
-                "hrv_baseline": readiness.get('hrvBaseline'),
-                "hrv_last_night": readiness.get('hrvLastNight'),
-                "body_battery_percent": readiness.get('bodyBattery'),
-                "stress_level": readiness.get('stressLevel'),
-                "training_load_balance": readiness.get('trainingLoadBalance'),
-                "acute_load": readiness.get('acuteLoad'),
-                "chronic_load": readiness.get('chronicLoad'),
-            }
-
-            # Remove None values
-            curated = {k: v for k, v in curated.items() if v is not None}
+            # Same entry shape as get_training_readiness, so curate it the same way
+            curated = _curate_training_readiness(readiness)
+            curated.setdefault("date", date)
 
             return json.dumps(curated, indent=2)
         except Exception as e:
             return f"Error retrieving morning training readiness: {str(e)}"
+
+    @app.tool()
+    async def get_recovery_time_remaining(date: str = "") -> str:
+        """Get remaining recovery time in hours for a day.
+
+        This is the Firstbeat recovery clock shown on-device, distinct from
+        Training Readiness score (missing on some devices such as Forerunner 255)
+        and from Training Status ACWR. Training Readiness values are snapshots:
+        remaining_hours and state describe the snapshot at as_of (Garmin's local
+        timestamp when available), not a live countdown. remaining_hours_at_snapshot
+        retains the same value explicitly. For today only, when snapshots are
+        absent, the tool estimates remaining recovery by decaying recent activity
+        assignments and reports the estimate's as_of time. Today uses GARMIN_TZ
+        if set, otherwise the server's local date. Request failures are reported
+        as errors, or source_errors when another source supplies usable data.
+
+        Args:
+            date: Date in YYYY-MM-DD format. Defaults to today.
+        """
+        try:
+            today = datetime.datetime.now(read_timezone()).date()
+            date = (date or "").strip() or today.isoformat()
+            datetime.datetime.strptime(date, "%Y-%m-%d")
+        except ValueError:
+            return f"Invalid date {date!r}. Use YYYY-MM-DD."
+
+        try:
+            curated = _collect_recovery_time(garmin_client, date)
+            return json.dumps(curated, indent=2)
+        except Exception as e:
+            return f"Error retrieving recovery time remaining: {str(e)}"
 
     return app

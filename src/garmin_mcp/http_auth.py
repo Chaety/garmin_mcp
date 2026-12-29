@@ -1,127 +1,95 @@
-"""Shared-secret authentication for the HTTP transports.
+"""Shared-secret bearer auth for the HTTP transports (#339).
 
-The MCP endpoint exposes full read and write access to a Garmin account and
-performs no authentication of its own. That is tolerable while it is bound to
-loopback, but not once it is published — self-hosting behind a home router or a
-tunnel puts it on the open internet, where a URL is the only thing between a
-stranger and the account.
+GARMIN_MCP_TRANSPORT=streamable-http|sse serves full read/write access to the
+Garmin account. With GARMIN_MCP_HTTP_TOKEN set, every request must carry
+``Authorization: Bearer <token>``; the liveness and readiness probes stay open
+because they reveal nothing beyond "up" and "logged in".
 
-Set ``GARMIN_MCP_API_KEY`` and every HTTP request must carry that secret, in
-either header:
-
-    Authorization: Bearer <key>
-    X-API-Key: <key>
-
-Unset, nothing here applies and the server behaves exactly as before, so the
-stdio and loopback setups are unaffected.
-
-This is a shared secret, not a login: it says the caller holds the key, nothing
-more. Pair it with HTTPS — over plain HTTP the key travels in clear text and
-anyone on the path can lift it.
+FastMCP builds its Starlette app inside streamable_http_app() / sse_app() and
+offers no middleware hook short of the full OAuth resource-server setup (its
+AuthSettings require an issuer URL), so the built app is wrapped instead.
 """
 
 import hmac
-import json
+import ipaddress
 import os
 
-# A health probe has to answer before the prober can hold any credential, and
-# it discloses nothing but liveness.
-DEFAULT_EXEMPT_PATHS = ("/healthz",)
+from starlette.responses import JSONResponse
 
-_UNAUTHORIZED_BODY = json.dumps(
-    {
-        "error": "unauthorized",
-        "detail": (
-            "Send the server's key as 'Authorization: Bearer <key>' "
-            "or 'X-API-Key: <key>'."
-        ),
-    }
-).encode()
+# Probes carry no Garmin data and are polled by orchestrators that usually
+# cannot attach headers.
+UNAUTHENTICATED_PATHS = frozenset({"/healthz", "/readyz"})
 
 
-def api_key() -> str | None:
-    """The configured shared secret, or None when authentication is off."""
-    return os.getenv("GARMIN_MCP_API_KEY") or None
+def resolve_http_token() -> str | None:
+    """Read GARMIN_MCP_HTTP_TOKEN; None when unset or blank."""
+    token = os.getenv("GARMIN_MCP_HTTP_TOKEN", "").strip()
+    return token or None
 
 
-def _presented_key(headers: list[tuple[bytes, bytes]]) -> str | None:
-    """Pull the caller's key out of either accepted header.
-
-    Args:
-        headers: ASGI raw headers, lowercase names to raw values.
-
-    Returns:
-        The key the caller presented, or None if neither header carried one.
-    """
-    for raw_name, raw_value in headers:
-        name = raw_name.decode("latin-1").lower()
-        value = raw_value.decode("latin-1").strip()
-
-        if name == "x-api-key" and value:
-            return value
-
-        if name == "authorization":
-            scheme, _, token = value.partition(" ")
-            if scheme.lower() == "bearer" and token.strip():
-                return token.strip()
-
-    return None
+def is_loopback(host: str) -> bool:
+    """True when the bind address only accepts connections from this machine."""
+    host = host.strip().strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
-class ApiKeyMiddleware:
-    """ASGI middleware rejecting requests without the shared secret.
+class BearerTokenGate:
+    """ASGI wrapper that rejects HTTP requests without the shared bearer token."""
 
-    Written against the raw ASGI interface rather than Starlette's
-    ``BaseHTTPMiddleware``: that class buffers the response through a queue,
-    which would defeat the streaming the MCP transports rely on.
-    """
-
-    def __init__(self, app, key: str, exempt_paths=DEFAULT_EXEMPT_PATHS):
+    def __init__(self, app, token: str):
         self._app = app
-        self._key = key
-        self._exempt_paths = tuple(exempt_paths)
+        self._token = token.encode("utf-8")
+
+    def authorized(self, scope) -> bool:
+        for name, value in scope.get("headers") or ():
+            if name.lower() != b"authorization":
+                continue
+            scheme, _, credential = value.strip().partition(b" ")
+            return scheme.lower() == b"bearer" and hmac.compare_digest(
+                credential.strip(), self._token
+            )
+        return False
 
     async def __call__(self, scope, receive, send):
-        # Lifespan and websocket scopes carry no headers to check.
-        if scope["type"] != "http" or scope.get("path") in self._exempt_paths:
-            return await self._app(scope, receive, send)
-
-        presented = _presented_key(scope.get("headers") or [])
-
-        # compare_digest keeps the comparison constant-time, so a wrong key
-        # cannot be refined one character at a time from response timings.
-        if presented is not None and hmac.compare_digest(presented, self._key):
-            return await self._app(scope, receive, send)
-
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 401,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(_UNAUTHORIZED_BODY)).encode()),
-                    # Tells a client which scheme to retry with, per RFC 7235.
-                    (b"www-authenticate", b'Bearer realm="garmin-mcp"'),
-                ],
-            }
-        )
-        await send({"type": "http.response.body", "body": _UNAUTHORIZED_BODY})
+        if (
+            scope["type"] == "http"
+            and scope.get("path") not in UNAUTHENTICATED_PATHS
+            and not self.authorized(scope)
+        ):
+            response = JSONResponse(
+                {
+                    "error": "unauthorized",
+                    "detail": "Send 'Authorization: Bearer <GARMIN_MCP_HTTP_TOKEN>'.",
+                },
+                status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="garmin-mcp"'},
+            )
+            await response(scope, receive, send)
+            return
+        await self._app(scope, receive, send)
 
 
-def protect(fastmcp, key: str) -> None:
-    """Wrap ``fastmcp``'s HTTP app factories so every app they build is guarded.
+def install_http_bearer_auth(fastmcp, token: str) -> None:
+    """Make fastmcp's HTTP apps require the bearer token on every request."""
+    for builder_name in ("streamable_http_app", "sse_app"):
+        builder = getattr(fastmcp, builder_name)
 
-    FastMCP builds a fresh Starlette app inside ``run()``, so middleware added
-    to an app we build ourselves would be thrown away. Decorating the factories
-    instead means the protection survives however the library chooses to serve,
-    and leaves the run path itself untouched.
-    """
-    for factory_name in ("streamable_http_app", "sse_app"):
-        original = getattr(fastmcp, factory_name, None)
-        if original is None:  # pragma: no cover - depends on mcp version
-            continue
+        def build(*args, _builder=builder, **kwargs):
+            return BearerTokenGate(_builder(*args, **kwargs), token)
 
-        def guarded(*args, _original=original, **kwargs):
-            return ApiKeyMiddleware(_original(*args, **kwargs), key)
+        setattr(fastmcp, builder_name, build)
 
-        setattr(fastmcp, factory_name, guarded)
+
+def exposure_warning(host: str, port: int) -> str:
+    """Startup warning for an HTTP bind beyond loopback with no token."""
+    return (
+        f"WARNING: GARMIN_MCP_HOST={host} accepts connections from other machines "
+        f"and GARMIN_MCP_HTTP_TOKEN is not set: anyone who can reach port {port} "
+        "has full read/write access to the Garmin account. Set "
+        "GARMIN_MCP_HTTP_TOKEN, or front the server with an authenticating proxy."
+    )

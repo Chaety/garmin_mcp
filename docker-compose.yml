@@ -1,13 +1,14 @@
 # Self-hosted deployment: builds the image and serves MCP over HTTP.
 #
-# Put the API key in a .env file beside this one (git ignores it):
+# Put the token in a .env file beside this one (git ignores it):
 #
-#     GARMIN_MCP_API_KEY=<a long random string>
+#     GARMIN_MCP_HTTP_TOKEN=<a long random string>
 #
-# Generate one with:  openssl rand -base64 32
+# Generate one with:  openssl rand -hex 32
 #
-# Seed the token volume once from a machine where MFA can be completed — see
-# "Self-hosting on a NAS or home server" in the README.
+# Seed the token volume once from a machine where MFA can be completed:
+#
+#     docker compose run --rm garmin-mcp garmin-mcp-auth
 #
 # For a local stdio client (Claude Desktop, MCP Inspector) use uvx instead:
 # this file is for hosting the server, not for running one copy per client.
@@ -22,14 +23,20 @@ services:
     environment:
       - GARMIN_MCP_TRANSPORT=${GARMIN_MCP_TRANSPORT:-streamable-http}
       # Bound to every interface, because otherwise the published port reaches
-      # nothing. The API key is what keeps that from meaning "open to anyone
-      # who can route here", so compose refuses to start without one.
+      # nothing. The token is what keeps that from meaning "open to anyone who
+      # can route here", so compose refuses to start without one.
       - GARMIN_MCP_HOST=0.0.0.0
       - GARMIN_MCP_PORT=8000
-      - GARMIN_MCP_API_KEY=${GARMIN_MCP_API_KEY:?set GARMIN_MCP_API_KEY in .env (openssl rand -base64 32)}
+      - GARMIN_MCP_HTTP_TOKEN=${GARMIN_MCP_HTTP_TOKEN:?set GARMIN_MCP_HTTP_TOKEN in .env (openssl rand -hex 32)}
+      # Each call answers in its own short request, so no session sits open
+      # while the client idles.
+      - GARMIN_MCP_STATELESS_HTTP=${GARMIN_MCP_STATELESS_HTTP:-true}
       # The volume below is a real disk, so garminconnect's own token refreshes
       # survive a restart and no external token store is needed.
       - GARMINTOKENS=/root/.garminconnect
+      # The container's clock is UTC, which would put evening entries on the
+      # wrong day for anything that asks what "today" is.
+      - GARMIN_TZ=${GARMIN_TZ:-Asia/Seoul}
       # - GARMIN_IS_CN=true  # Garmin Connect China (garmin.cn)
 
     ports:
@@ -40,17 +47,8 @@ services:
 
     restart: unless-stopped
 
-    # /healthz takes no API key precisely so a probe can reach it.
-    healthcheck:
-      test:
-        - CMD
-        - python
-        - -c
-        - import urllib.request; urllib.request.urlopen("http://127.0.0.1:8000/healthz")
-      interval: 60s
-      timeout: 5s
-      retries: 3
-      start_period: 40s
+    # The image carries its own HEALTHCHECK, which probes /healthz whenever the
+    # transport is an HTTP one.
 
 volumes:
   garmin-tokens:

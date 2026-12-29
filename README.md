@@ -10,11 +10,11 @@ Garmin's API is accessed via the awesome [python-garminconnect](https://github.c
 
 - List recent activities with pagination support
 - Get detailed activity information
-- Edit activities: name, type, description/notes, event type, perceived effort (RPE), and feel
+- Edit activities: name, type, description/notes, event type, perceived effort (RPE), feel, and strength exercise sets
 - Access health metrics (steps, heart rate, sleep, stress, respiration)
 - View body composition data
 - Track training status and readiness
-- Access cycling FTP and lactate threshold metrics
+- Access cycling FTP and lactate threshold metrics; read and update per-sport FTP and power zones
 - Manage gear and equipment, including free-text notes returned by `get_gear`
 - Access workouts and training plans
 - Inspect detailed workout step structures, including repeat groups and swim pace targets
@@ -25,25 +25,71 @@ Garmin's API is accessed via the awesome [python-garminconnect](https://github.c
 
 ### Tool Coverage
 
-This MCP server implements **110+ tools** covering ~90% of the [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) library (v0.3.2):
+This MCP server registers **185 tools** across 18 functional modules using [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) (v0.3.22):
 
-- ✅ Activity Management (20 tools) - includes write tools for type, description, event type, perceived effort, and feel
-- ✅ Health & Wellness (33 tools) - includes custom lightweight summary tools
-- ✅ Training & Performance (13 tools) - includes CTL/ATL/TSB, HRV, VO2 max, and respiration trends
-- ✅ Workouts (8 tools)
-- ✅ Devices (7 tools)
-- ✅ Gear Management (5 tools)
+- ✅ Activity Management (23 tools) - includes write tools for type, description, event type, perceived effort, feel, and exercise sets
+- ✅ Health & Wellness (34 tools) - includes custom lightweight summary tools and a compact lifestyle log over a date range
+- ✅ Training & Performance (20 tools) - includes CTL/ATL/TSB, HRV, VO2 max, respiration trends, and power zones / FTP updates
+- ✅ Workouts (22 tools) - includes editing, copying, rescheduling and validating workouts, and scheduling Garmin's training plans
+- ✅ Devices (7 tools) - includes sending a workout to a device
+- ✅ Gear Management (3 tools)
 - ✅ Weight Tracking (5 tools)
-- ✅ Challenges & Badges (10 tools)
-- ✅ Nutrition (9 tools) - food logs, meals, custom foods, food logging, and multi-day intake summaries
+- ✅ Challenges & Badges (9 tools)
+- ✅ Nutrition (15 tools) - food logs, meals, custom foods, food logging, and multi-day intake summaries
 - ✅ Women's Health (3 tools)
-- ✅ User Profile (3 tools)
-- ✅ High-Level Workout Builders (4 tools) - create and schedule workouts without writing JSON
-- ✅ Courses (5 tools) - list / get details / upload GPX as course / download GPX / delete course
-- ✅ Activity Analysis (2 tools) - FIT file parsing, Power Duration Curve; requires power meter and/or Di2
+- ✅ ECG (2 tools) - ECG App recordings: rhythm classification, average HR, symptoms, and the single-lead waveform
+- ✅ User Profile (6 tools)
+- ✅ High-Level Workout Builders (8 tools) - preview, create and schedule workouts without writing JSON
+- ✅ Courses (6 tools) - list / get details / upload GPX as course / download GPX / delete course / set course privacy (public/private)
+- ✅ Activity Analysis (4 tools) - FIT file parsing, resampled FIT streams, Power Duration Curve; requires power meter and/or Di2
 - ✅ Activity File Downloads (2 tools) - download activity files in FIT, GPX, TCX, or CSV format
+- ✅ Data Management (3 tools) - upload body composition, hydration, and blood pressure
+- ✅ Calendar Events (8 tools) - read, create, update, and delete races, other events, and notes
+- ✅ Jet Lag Adviser (5 tools) - trips, flights, and daily light / sleep / activity guidance
 
-> **Note:** Activity Analysis tools require a compatible power meter (e.g., Garmin Rally, Favero Assioma, PowerTap P1) and/or Shimano Di2 / SRAM eTap electronic shifting. The `fitparse` dependency is installed automatically.
+The tool list is generated from these registrations by `scripts/generate_dxt_tools.py` and included in `dxt/manifest.json`. Activity Analysis and Activity File Downloads share one module.
+
+> **Note:** Power/DI2-specific analyses require a compatible power meter (e.g., Garmin Rally, Favero Assioma, PowerTap P1) and/or Shimano Di2 / SRAM eTap electronic shifting. HR-only resampling does not. The `fitparse` dependency is installed automatically.
+
+### Resampled FIT streams
+
+`get_activity_resampled_stream(activity_id, fields=["hr", "power", "speed"], resolution="30s")`
+returns time-weighted **5s, 30s or 60s bins**, rather than raw FIT messages. It is
+included in the `activities` tool profile. Available numeric fields are `hr`
+(bpm), `power` (W), `speed` (m/s), `cadence` (FIT rpm), `temperature` (C), `grade`
+(%), `altitude` and `distance` (m). Altitude/distance use the last observed value;
+other fields use duration-weighted means. No power meter is needed for HR-only
+streams.
+
+- `time_basis="active"` removes explicit FIT timer pauses; `"elapsed"` preserves
+  wall-clock bins. Neither infers moving time from speed.
+- Values never carry across pauses. Across gaps over 5s, only one nominal sample
+  period is credited; the remainder is missing. This is a conservative coverage
+  heuristic, not evidence that a sensor failed. Missing values are absent, not
+  zero. `field_coverage_s` reports each bin's observed seconds per field.
+- `offset` and `page_size` paginate **bins**, not FIT messages (500 bins maximum).
+  Keep the same fields/resolution/time basis and pass the returned `source_sha256`
+  as `expected_source_sha256` on later pages to reject changed FIT data. Every
+  page downloads and decodes again; there is no disk cache.
+- Processing is bounded to 32 MiB compressed/decompressed payloads, 100,000
+  records, 1,000 timer events and seven elapsed days. Multi-session/multisport FIT
+  files are refused rather than silently merged. Original FIT does not reflect
+  all later Garmin Connect edits.
+
+This is a read-only extraction from #295: no authentication or dependency changes,
+threshold inference, physiology database, training-plan writes, GPS export, raw
+field aliases or sensor-health analysis. Use `get_activity_fit_messages` for the
+raw message view; the resampling tool does not replace it.
+
+### ECG Recordings
+
+`get_ecg_recordings` lists the ECG App recordings in a date range (rhythm
+classification such as `SINUS_NORMAL` or `AFIB`, average heart rate, RMSSD HRV,
+symptoms, device), and `get_ecg_recording` returns one recording's parameters
+(lead type, sample rate, duration) with the 128 Hz waveform in mV on request
+(`include_samples=true`, 3840 values for a 30 s recording). Accounts
+without the ECG feature get a 404 error. The classification is the device's own
+result, not a medical diagnosis.
 
 ### Gear Notes
 
@@ -66,6 +112,34 @@ Two tools let you download a raw activity file to disk:
 
 **First-run behavior:** if no directory is configured, `download_activity_file` returns `status: "needs_setup"`. The assistant will ask where you want to save files (suggesting the current directory as default), call `set_fit_download_dir` to persist your choice, and then retry the download automatically.
 
+### Strength Exercise Sets
+
+`set_activity_exercise_sets(activity_id, sets)` writes structured sets onto a recorded
+strength activity, the same per-set grid the Garmin Connect "Edit sets" screen saves, so
+they appear in Garmin's exercise history and volume charts. It **replaces every existing
+set**, including watch-detected ones; read them first with `get_activity_exercise_sets`
+if you want to keep any.
+
+Each set takes a `category` and optional `exercise_name` using Garmin's keys from
+[`Exercises.json`](https://connect.garmin.com/web-data/exercises/Exercises.json), plus
+optional `reps`, `weight_kg` or `weight_lb` (omit for bodyweight), `duration_seconds` and
+`rest_seconds`. Garmin rejects unknown keys and leaves the activity unchanged.
+
+If the watch recorded the right sets but misidentified the exercises, pass
+`keep_timing: true`: the recorded start times, durations and rest periods are kept and only
+the exercise, reps and weight are replaced, in order. The number of sets must match the
+activity's recorded active sets.
+
+```json
+{
+  "activity_id": 12345678901,
+  "sets": [
+    {"category": "DEADLIFT", "exercise_name": "BARBELL_DEADLIFT", "reps": 5, "weight_kg": 150, "rest_seconds": 180},
+    {"category": "PULL_UP", "reps": 8}
+  ]
+}
+```
+
 ### Intentionally Skipped Endpoints
 
 Some endpoints are not implemented due to performance or complexity considerations:
@@ -77,27 +151,64 @@ Some endpoints are not implemented due to performance or complexity consideratio
 - `upload_running_workout()`, `upload_cycling_workout()`, `upload_swimming_workout()` - Sport-specific workout uploads. Use `upload_workout()` for general workouts.
 
 **Maintenance & Destructive Operations:**
-- `delete_activity()`, `delete_blood_pressure()` - Destructive operations require careful consideration.
+- `delete_blood_pressure()` - Destructive operations require careful consideration.
+- `delete_activity()` is implemented with a confirmation gate: call once to
+  preview, then again with `confirm=true` to delete. Deletions are logged to
+  stderr. There is no undo.
 - Internal/Auth methods: `login()`, `resume_login()`, `connectapi()`, `download()` - Handled automatically by the library.
 
 If you need any of these endpoints, please [open an issue](https://github.com/Taxuspt/garmin_mcp/issues).
 
 ## Tool Filtering
 
-This server registers 110+ tools by default, which can be a lot of context for
-an LLM to carry in every session. You can expose only the tools you need with
-two optional environment variables:
+This server registers 185 tools by default, which is a lot of context for an
+LLM to carry in every session. You can expose only the tools you need with
+three optional environment variables:
 
 | Env var | Effect |
 |---|---|
-| `GARMIN_ENABLED_TOOLS` | Comma-separated **allowlist** — if set, *only* these tools are registered. |
-| `GARMIN_DISABLED_TOOLS` | Comma-separated **denylist** — listed tools are skipped. Ignored if an allowlist is set. |
+| `GARMIN_TOOL_PROFILE` | A built-in subset by area: `minimal`, `health`, `activities`, `workouts`, `training`, `nutrition`, or `all` (the default). Combine several with commas, e.g. `health,training`. |
+| `GARMIN_ENABLED_TOOLS` | Comma-separated **allowlist** — if set, *only* these tools are registered. With a profile, these are **added** to it instead. |
+| `GARMIN_DISABLED_TOOLS` | Comma-separated **denylist** — listed tools are skipped. Ignored if an allowlist is set, unless a profile is also set; then it removes tools from the profile. |
 
-Tool names are case-insensitive. With neither variable set, all tools register
+Tool names are case-insensitive. With none of them set, all tools register
 (unchanged default behaviour). Names that match no tool are ignored with a
-warning on stderr, which makes typos easy to spot.
+warning on stderr, which makes typos easy to spot. An unknown profile name
+stops the server at startup with the list of known profiles.
 
-Example — expose only sleep, stress, and recent activities:
+### Profiles
+
+| Profile | Tools | What it covers |
+|---|---:|---|
+| `minimal` | 20 | Recent activities with splits, daily stats, sleep, HRV, stress, body battery, training readiness and status |
+| `health` | 61 | Every health_wellness tool plus weight, body composition, blood pressure, hydration, women's health, fitness age, HRV and respiration trends, jet lag |
+| `activities` | 43 | Activity list, detail, splits and edits; FIT analysis and power curve; gear; courses |
+| `workouts` | 42 | Workout library, upload, validate, schedule and delete; the high-level builders; the calendar |
+| `training` | 40 | Training status, load, effect, VO2max, FTP and power zones (read and update), lactate threshold, endurance and hill scores, readiness, recovery time, personal records, race predictions, goals, badges |
+| `nutrition` | 23 | Food log, custom foods, daily nutrition settings, hydration, energy balance |
+
+Every profile also includes the identity and unit tools (`get_full_name`, `get_heart_rate_zones`, `get_unit_system`, `get_user_profile`, `get_userprofile_settings`), so the
+client can label the numbers it gets back.
+
+Example — a coaching session that needs training metrics and the workout tools:
+
+```json
+"env": {
+  "GARMIN_TOOL_PROFILE": "training,workouts"
+}
+```
+
+Example — the health profile plus recent activities, without the write tools:
+
+```json
+"env": {
+  "GARMIN_TOOL_PROFILE": "health",
+  "GARMIN_ENABLED_TOOLS": "get_activities,get_activity",
+  "GARMIN_DISABLED_TOOLS": "add_weigh_in,add_weigh_in_with_timestamps,delete_weigh_ins,add_body_composition,add_hydration_data,set_blood_pressure"
+}
+```
+
+Example — hand-pick tools without a profile:
 
 ```json
 "env": {
@@ -108,6 +219,47 @@ Example — expose only sleep, stress, and recent activities:
 ## High-level workout tools
 
 These builder tools let an LLM create and schedule workouts without writing raw Garmin JSON.
+
+### `preview_cycling_workout` (offline, no writes)
+
+Build a cycling workout payload before deciding whether to upload it. Unlike the
+`create_*` tools below, this preview **never contacts Garmin, uploads, schedules,
+or changes a profile**. It is included in the `workouts` profile, not `minimal`.
+
+```json
+{
+  "name": "Cycling intervals",
+  "steps": [
+    {"type": "warmup", "duration_seconds": 300, "hr_zone": "Z2"},
+    {"type": "repeat", "repeats": 3, "steps": [
+      {"duration_seconds": 60, "power_zone": 4},
+      {"type": "recovery", "duration_seconds": 120, "hr_min": 110, "hr_max": 130}
+    ]},
+    {"type": "cooldown", "duration_seconds": 300}
+  ]
+}
+```
+
+Executable steps accept exactly one of `duration_seconds` or `distance_m` and
+optionally one target family: `hr_zone` (Z1–Z5 or 1–5), `hr_min`/`hr_max` (bpm),
+or `power_zone` (named FTP zone 1–7). Omit the target for an open step. Supported
+step types are `warmup`, `interval`/`work`, `recovery`, `cooldown`, and `repeat`.
+Zones refer to the cycling sport's existing Garmin configuration on upload; the
+preview does not infer or fetch FTP/HR-zone settings. Absolute watt ranges are
+intentionally unsupported, rather than selecting a disputed target mapping.
+
+The result contains `workout_data`, `write_performed: false`, and a summary of
+expanded executable steps, timed seconds and distance meters (including repeats).
+Timed seconds exclude distance-based steps; they are **not** an estimated total
+duration for a mixed workout. Repeat groups remain compact. The preview limits
+are 100 step definitions, three nested repeat groups, repeats 2–50, and 1,000
+expanded executable steps. Invalid/non-finite values and unknown fields are
+rejected. These are local preview limits, not asserted Garmin device limits.
+
+After reviewing it, pass **only** `workout_data` to a separate `upload_workout`
+call if you want to create it. Local preview/upload-schema validation does not
+prove device rendering or acceptance. Existing upload and scheduling tools retain
+their behavior; this preview does not add a new write path.
 
 ### `create_walk_run_workout`
 
@@ -437,6 +589,11 @@ directory, selected with the `GARMINTOKENS` environment variable.
 server reads and writes tokens there instead, leaving the default store
 untouched.
 
+garminconnect 0.3.22 rejects token paths through symlinks owned by a non-root
+user. If your token path is a symlink, point `GARMINTOKENS` at the real
+directory instead. `garmin_tokens.json` itself must also be a regular file.
+`garmin-mcp-auth --diagnose` names the symlink and the real path.
+
 #### Step 1: Authenticate each account into its own directory
 
 ```bash
@@ -480,9 +637,10 @@ Trying to login to Garmin Connect using token data from directory '/home/you/.ga
 #### Notes
 
 - **No silent fallback.** If `GARMINTOKENS` points at a directory with no valid
-  tokens, startup fails with `GarminConnectAuthenticationError` rather than
-  falling back to the default store. A misconfigured second server cannot
-  silently reuse the first account's session.
+  tokens and login fails, the server logs the failure and tool calls fail;
+  HTTP `/readyz` remains unavailable (503). The server does not switch to the
+  default token store, so a misconfigured second server cannot silently reuse
+  the first account's session.
 - **`${HOME}` is expanded** even when an MCP client passes it through
   unresolved, and `~` works on Windows via `USERPROFILE`.
 - **Restrict write tools on secondary accounts.** Tools such as
@@ -521,19 +679,22 @@ Your Garmin Connect credentials are read from environment variables:
 - `GARMIN_PASSWORD_FILE`: Path to a file containing your Garmin Connect password
 - `GARMIN_IS_CN`: Set to `true` to use Garmin Connect China (garmin.cn) instead of the international version (default: `false`)
 - `GARMIN_FIT_DOWNLOAD_DIR`: Default directory for downloaded activity files. When set, skips the first-run setup prompt in `download_activity_file`.
+- `GARMIN_TZ`: Your IANA time zone (e.g. `America/Los_Angeles`). `add_body_composition` and `set_blood_pressure` interpret timestamps without an offset in this zone; otherwise they use UTC, independent of the server's zone. A date-only body composition entry uses noon in this zone or UTC. An explicit offset (e.g. `2026-11-02T18:36:00-05:00`) takes precedence. Set `GARMIN_TZ` or provide an offset to preserve your local wall time and calendar day; noon UTC can be a different day in some time zones. With no timestamp, blood pressure uses the current time in `GARMIN_TZ` or UTC. `get_device_last_used` reports an offset and uses this zone if set, otherwise the server's zone.
 - `GARMIN_FIT_CONFIG`: Path to the persisted download-directory config file (default: `~/.garminconnect_fit_config.json`).
 
 File-based secrets are useful in certain environments, such as inside a Docker container. Note that you cannot set both `GARMIN_EMAIL` and `GARMIN_EMAIL_FILE`, similarly you cannot set both `GARMIN_PASSWORD` and `GARMIN_PASSWORD_FILE`.
+
+`add_body_composition` sends an explicit UTC offset, so the result does not depend on the host's time zone. A local timestamp without an offset during a rollback is interpreted as the first occurrence in `GARMIN_TZ`; supply an explicit offset to select the intended occurrence.
 
 ### Transport
 
 By default the server communicates over **stdio**, which is what Claude Desktop, the MCP Inspector, and most local clients expect. To serve over **HTTP** instead (e.g. when running in a container or Kubernetes), set the transport via environment variables:
 
 - `GARMIN_MCP_TRANSPORT`: `stdio` (default), `streamable-http`, or `sse`
-- `GARMIN_MCP_HOST`: bind address for HTTP transports (default `127.0.0.1`; set to `0.0.0.0` only when the endpoint is fronted by an authenticating reverse proxy)
+- `GARMIN_MCP_HOST`: bind address for HTTP transports (default `127.0.0.1`; set to `0.0.0.0` only together with `GARMIN_MCP_HTTP_TOKEN` or behind an authenticating reverse proxy)
 - `GARMIN_MCP_PORT`: bind port for HTTP transports (default `8000`)
-- `GARMIN_MCP_STATELESS`: `streamable-http` only — keep no per-client session (default `true`). See [Remote deployment](#remote-deployment-http-transports) for why this matters on pay-per-second hosting.
-- `GARMIN_MCP_JSON_RESPONSE`: `streamable-http` only — answer with plain JSON rather than an event stream (default: follows `GARMIN_MCP_STATELESS`)
+- `GARMIN_MCP_HTTP_TOKEN`: shared secret for the HTTP transports. When set, every request to `/mcp`, `/sse` and `/messages/` must carry `Authorization: Bearer <token>`; anything else gets `401`. `/healthz` and `/readyz` stay open for probes. See [Protecting the HTTP endpoint](#protecting-the-http-endpoint).
+- `GARMIN_MCP_STATELESS_HTTP`: set to `true` to run `streamable-http` without sessions (default `false`). The MCP SDK drops a stateful session after 30 minutes idle, so the first call after an idle gap gets `404 Session not found`; some clients (including claude.ai custom connectors) report that as a failed tool call rather than re-initializing and retrying. Stateless mode has no sessions to expire. No tool in this server depends on session state, so nothing is lost. Recommended for long-lived remote deployments.
 - `GARMIN_MCP_CALL_TIMEOUT`: per-request timeout in seconds for calls to Garmin (default `90`). Garmin's API occasionally stalls a single request indefinitely; without this bound the call hangs until the MCP client's own timeout fires and reports the whole server as unresponsive. On timeout the tool returns a clear, retry-able error instead. Set to `0` to disable the bound.
 
 ```bash
@@ -543,9 +704,38 @@ GARMIN_MCP_TRANSPORT=streamable-http garmin-mcp
 When an HTTP transport is selected:
 
 - MCP clients connect to the **`/mcp`** path (e.g. `http://localhost:8000/mcp`).
-- A plain **`GET /healthz`** endpoint is exposed for liveness/readiness probes.
+- **`GET /healthz`** returns `ok` as soon as the server is up — use it as a **liveness** probe.
+- **`GET /readyz`** reports whether Garmin login has finished — use it as a **readiness** probe. It returns `200 {"status": "ready"}` once login succeeded, and `503` with `{"status": "pending"}` while login is still running or `{"status": "failed"}` if it failed (re-run `garmin-mcp-auth` and restart).
 
-The server itself performs **no authentication** on the HTTP endpoint — put it behind a reverse proxy (nginx, Traefik, Authelia, etc.) if it is reachable beyond localhost.
+#### Protecting the HTTP endpoint
+
+The HTTP transports expose full read/write access to the Garmin account, so
+the server binds to loopback by default. For anything reachable from other
+machines, set a shared secret and have the client send it as a bearer token:
+
+```bash
+export GARMIN_MCP_HTTP_TOKEN="$(openssl rand -hex 32)"
+GARMIN_MCP_TRANSPORT=streamable-http GARMIN_MCP_HOST=0.0.0.0 garmin-mcp
+```
+
+```bash
+# rejected: 401 {"error": "unauthorized", ...}
+curl -i http://localhost:8000/mcp
+# accepted (the MCP handshake then proceeds as usual)
+curl -i -H "Authorization: Bearer $GARMIN_MCP_HTTP_TOKEN" http://localhost:8000/mcp
+```
+
+Most MCP clients accept custom headers for remote servers (Claude Desktop and
+claude.ai connectors, the MCP Inspector, and the SDK clients all do); put the
+same `Authorization: Bearer …` header there. The comparison is constant-time.
+`/healthz` and `/readyz` never require the token, since they only report that
+the process is up and whether the Garmin login finished.
+
+Without the token the server still starts, but if `GARMIN_MCP_HOST` is not a
+loopback address it prints a warning on stderr that the account is exposed. A
+reverse proxy with its own authentication (nginx, Traefik, Authelia, etc.)
+remains a fine alternative; the token is the small, built-in option for the
+common self-hosted case.
 
 ### Garmin Connect China (garmin.cn)
 
@@ -826,10 +1016,10 @@ docker compose up -d
 
 If you have multi-factor authentication (MFA) enabled on your Garmin account:
 
-1. Run the container in interactive mode:
+1. Run the authentication CLI with the service's token volume:
 
 ```bash
-docker compose run --rm garmin-mcp
+docker compose run --rm --entrypoint garmin-mcp-auth garmin-mcp
 ```
 
 2. When prompted, enter your MFA code:
@@ -867,181 +1057,6 @@ docker volume rm garmin_mcp_garmin-tokens
 To use the Dockerized MCP server with Claude Desktop, you can configure it to communicate with the container. However, note that MCP servers typically communicate via stdio, which works best with direct process execution. For Docker-based deployments, consider using the standard `uvx` method shown in the [With Claude Desktop](#with-claude-desktop) section instead.
 
 
-## Remote deployment (HTTP transports)
-
-By default the server talks over **stdio**, which is what local clients such as
-Claude Desktop expect. To host it remotely, pick an HTTP transport with
-`GARMIN_MCP_TRANSPORT`.
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `GARMIN_MCP_TRANSPORT` | `stdio` | `stdio`, `sse`, or `streamable-http` |
-| `GARMIN_MCP_HOST` | `127.0.0.1` | Bind address; a container must set `0.0.0.0` |
-| `GARMIN_MCP_PORT` | `8000` | Bind port |
-| `GARMIN_MCP_STATELESS` | `true` | streamable-http only: keep no per-client session |
-| `GARMIN_MCP_JSON_RESPONSE` | follows `GARMIN_MCP_STATELESS` | streamable-http only: plain JSON instead of an event stream |
-| `GARMIN_MCP_API_KEY` | unset | Shared secret every HTTP request must present. See [Authenticating a published endpoint](#authenticating-a-published-endpoint) |
-
-### Prefer `streamable-http` over `sse` when you pay per second
-
-SSE holds one request open for the entire client session. On platforms that
-bill per request-second — Google Cloud Run among them — you are charged for
-every second that request stays open, so an idle connection costs exactly as
-much as a busy one. A client left connected all day bills all day.
-
-Stateless `streamable-http` answers each tool call in its own short request and
-closes it, so nothing is billed between calls. Measured against this server:
-
-| Transport | Time the request stays open |
-| --- | --- |
-| `streamable-http` (stateless) | ~0.003 s per call |
-| `sse` | until the client disconnects or the platform timeout fires |
-
-The bind address defaults to loopback because the HTTP transport performs no
-authentication of its own: a `0.0.0.0` default would expose full read/write
-access to the Garmin account to the whole network. A container has to reach the
-port from outside, so set `GARMIN_MCP_HOST=0.0.0.0` there explicitly.
-
-### Persisting tokens on an ephemeral filesystem
-
-A container's filesystem does not survive a restart, and a container cannot log
-in again on its own — a fresh Garmin login needs an MFA code typed at a
-terminal. Worse, garminconnect refreshes its access token periodically and
-writes the result back to the token path, so on a hosted instance every refresh
-is thrown away and each cold start falls back to the snapshot it was deployed
-with, until that one ages out too.
-
-Set `GARMIN_TOKENS_GCS` to a `gs://bucket/object.json` URI and those refreshes
-land somewhere durable instead, with instances handing the current token to each
-other:
-
-```bash
-GARMIN_TOKENS_GCS=gs://<bucket>/garmin_tokens.json
-```
-
-The object holds exactly what `client.dumps()` produces, so it is seeded by
-copying an authenticated token store up once and then maintained by the server.
-Writes use generation preconditions, so two instances refreshing at the same
-moment cannot leave a torn or stale object behind — the loser re-reads and keeps
-the winner's tokens.
-
-Unset, every code path here is a no-op. A broken or unreachable store is logged
-and skipped rather than raised, so the server still falls back to `GARMINTOKENS`
-instead of failing to start.
-
-Requires the optional dependency (already included in the Docker image):
-
-```bash
-pip install 'garmin-mcp[gcs]'
-```
-
-The service account needs `storage.objects.get` and `storage.objects.create` on
-the bucket.
-
-### Authenticating a published endpoint
-
-The MCP endpoint grants full read and write access to the Garmin account and
-authenticates nothing by itself. Bound to loopback that is fine. Published — a
-tunnel, a port forward, a NAS reachable from outside — a URL becomes the only
-thing between a stranger and the account, and the URL travels through every
-client that holds it.
-
-Set a shared secret and every HTTP request must carry it:
-
-```bash
-GARMIN_MCP_API_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-```
-
-Callers may present it in either header:
-
-```
-Authorization: Bearer <key>
-X-API-Key: <key>
-```
-
-In Claude's custom connector dialog, add it under **요청 헤더 / Request headers**.
-
-`GET /healthz` stays open, so container and router probes work without holding
-the key; it reports liveness and nothing else.
-
-Leave the variable unset and nothing changes — the stdio and loopback setups are
-unaffected. When an HTTP transport binds a non-loopback address without a key,
-the startup line says so in as many words.
-
-Two limits worth stating plainly. This is a shared secret, not a login: it says
-the caller holds the key, no more, and anyone it is copied to has the same
-access. And it must be paired with HTTPS — over plain HTTP the key is sent in
-clear text, so a terminating proxy (a tunnel, or the NAS's own reverse proxy
-with a certificate) belongs in front of it.
-
-### Self-hosting on a NAS or home server
-
-A machine that is already running has a real filesystem, so `GARMIN_TOKENS_GCS`
-is unnecessary: mount a volume and garminconnect's own token refreshes persist
-across restarts.
-
-`docker-compose.yml` is set up for this. Clone the repository, put the key in a
-`.env` beside it, and start:
-
-```bash
-git clone https://github.com/Taxuspt/garmin_mcp.git
-cd garmin_mcp
-echo "GARMIN_MCP_API_KEY=$(openssl rand -base64 32)" > .env
-docker compose up -d --build
-```
-
-`.env` is git-ignored, so the key never reaches a commit and `git pull` keeps
-working without conflicts. Compose refuses to start when the key is missing
-rather than coming up unauthenticated:
-
-```
-required variable GARMIN_MCP_API_KEY is missing a value:
-set GARMIN_MCP_API_KEY in .env (openssl rand -base64 32)
-```
-
-Publish on a different host port with `GARMIN_MCP_PUBLISH_PORT` in the same
-`.env`.
-
-#### Seeding the tokens
-
-The container cannot log in by itself — a fresh Garmin login needs an MFA code
-typed at a terminal. Authenticate once where you can do that, then copy the
-result into the volume:
-
-```bash
-garmin-mcp-auth                       # writes ~/.garminconnect
-docker compose cp ~/.garminconnect/. garmin-mcp:/root/.garminconnect/
-docker compose restart
-```
-
-From then on the server refreshes its own tokens into the volume.
-
-#### Reaching it from a client
-
-The key assumes HTTPS: over plain HTTP it is sent in clear text and anyone on
-the path can lift it. Terminate TLS in front of the container — the NAS's own
-reverse proxy with a certificate, or a tunnel that terminates for you — and
-point the client at `https://<host>/mcp`. Do not forward a plain HTTP port from
-a router.
-
-### Google Cloud Run
-
-```bash
-gcloud run deploy garmin-mcp \
-  --source . \
-  --region <region> \
-  --set-env-vars GARMIN_MCP_TRANSPORT=streamable-http,GARMIN_TOKENS_GCS=gs://<bucket>/garmin_tokens.json \
-  --cpu 0.5 --memory 512Mi \
-  --min-instances 0
-```
-
-Cloud Run injects `PORT`, so host and port need no further configuration. Keep
-`--min-instances 0` so the service scales to zero when unused, and leave CPU
-throttling at its default so CPU is billed only while a request is in flight.
-
-The MCP endpoint is then `https://<service-url>/mcp` (`/sse` for the SSE
-transport).
-
 ## Usage Examples
 
 Once connected in Claude, you can ask questions like:
@@ -1058,6 +1073,27 @@ Once connected in Claude, you can ask questions like:
 - "What's my season best 20-minute power and when did I set it?"
 
 ## Troubleshooting
+
+### `get_training_effect` returns HTTP 403 for a valid activity
+
+Garmin's activity-details endpoint (`/activity-service/activity/{id}`) can
+return **403 Forbidden** even when the same activity is visible in list tools.
+`get_training_effect` now falls back to activity list search, which still
+includes aerobic/anaerobic training effect for recent activities.
+
+If the activity is older than the recent-search window, list the activity with
+`get_activities` / `get_activities_by_date` and retry, or use those list fields
+directly.
+
+### `get_goals` returns no goals that exist in Garmin Connect
+
+Garmin's goal-service only returns goals created in Connect's current Goals UI
+(named distance/time targets such as a monthly cycling goal) when the request
+sends `Sec-Fetch-Site: same-origin` and uses a 1-based `start`. With
+`start=0`, it returns an empty list. python-garminconnect's `get_goals()` does not do both
+(through 0.3.16), so `get_goals` here calls `/goal-service/goal/goals`
+directly the way Connect's Goals page does, and uses the library call only as
+a fallback.
 
 ### "Failed to spawn process: No such file or directory"
 
@@ -1158,6 +1194,9 @@ GARMIN_EMAIL=you@example.com GARMIN_PASSWORD=secret garmin-mcp-auth
 # Verify existing tokens
 garmin-mcp-auth --verify
 
+# Show where tokens are looked up, what is on disk, and whether they work
+garmin-mcp-auth --diagnose
+
 # Force re-authentication (e.g., when tokens expire)
 garmin-mcp-auth --force-reauth
 
@@ -1167,7 +1206,7 @@ garmin-mcp-auth --token-path ~/.garmin_tokens
 
 #### Alternative: Manual First Run
 
-You can also authenticate by running the server once interactively:
+You can provide credentials from files to the authentication CLI:
 
 ```bash
 # Store credentials in files for security
@@ -1175,9 +1214,9 @@ echo "your_email@example.com" > ~/.garmin_email
 echo "your_password" > ~/.garmin_password
 chmod 600 ~/.garmin_email ~/.garmin_password
 
-# Run server interactively to authenticate
+# Run the authentication CLI before starting the server
 GARMIN_EMAIL_FILE=~/.garmin_email GARMIN_PASSWORD_FILE=~/.garmin_password \
-  uvx --python 3.12 --from git+https://github.com/Taxuspt/garmin_mcp garmin-mcp
+  uvx --python 3.12 --from git+https://github.com/Taxuspt/garmin_mcp garmin-mcp-auth
 
 # Enter MFA code when prompted
 # Tokens will be saved automatically
@@ -1209,7 +1248,7 @@ If using Docker, follow the [Handling MFA with Docker](#handling-mfa-with-docker
 
 #### Troubleshooting MFA
 
-**Error: "MFA authentication required but no interactive terminal available"**
+**Error: "MFA required; run 'garmin-mcp-auth' before starting the server."**
 
 Solution:
 1. Open terminal
@@ -1229,6 +1268,21 @@ garmin-mcp-auth --force-reauth
 garmin-mcp-auth --verify
 ```
 
+**`garmin-mcp-auth` succeeded, but the server still cannot log in**
+
+The server loads tokens only from `garmin_tokens.json` inside the token
+directory (`$GARMINTOKENS`, default `~/.garminconnect`). Its startup error says
+what it found there: no directory, no token file, a file it cannot read, or
+tokens Garmin rejected. The usual cause is the MCP client starting the server
+with a different `GARMINTOKENS` or `HOME` than the shell that ran
+`garmin-mcp-auth` (common with Claude Desktop on Windows), so the two resolve
+to different directories. Compare them with:
+```bash
+garmin-mcp-auth --diagnose
+```
+The `~/.garminconnect_base64` file that `garmin-mcp-auth` also writes is a copy
+for other garminconnect-based tools; the server does not read it.
+
 ## Testing
 
 This project includes comprehensive tests for all MCP tools. **All tests are currently passing (100%)**.
@@ -1236,7 +1290,10 @@ This project includes comprehensive tests for all MCP tools. **All tests are cur
 ### Running Tests
 
 ```bash
-# Run all integration tests (default - uses mocked Garmin API)
+# Run unit and integration tests (default - uses mocked Garmin API, e2e tests are deselected)
+uv run pytest
+
+# Run only the integration tests
 uv run pytest tests/integration/
 
 # Run tests with verbose output
@@ -1245,19 +1302,47 @@ uv run pytest tests/integration/ -v
 # Run a specific test module
 uv run pytest tests/integration/test_health_wellness_tools.py -v
 
-# Run end-to-end tests (requires real Garmin credentials)
+# Run end-to-end tests (requires real Garmin credentials).
+# Some of these create and delete foods, food logs and workouts in your account.
 uv run pytest tests/e2e/ -m e2e -v
 ```
 
 ### Test Structure
 
-- **Integration tests** (200+ tests): Test all MCP tools using FastMCP integration with mocked Garmin API responses
-- **End-to-end tests** (4 tests): Test with real MCP server and Garmin API (requires valid credentials)
+- **Unit tests** (`tests/unit/`): Test helpers, configuration, authentication logic, and packaging safeguards without contacting Garmin
+- **Integration tests** (`tests/integration/`): Test all MCP tools using FastMCP integration with mocked Garmin API responses
+- **Fixtures** (`tests/fixtures/`): Shared mock API responses and captured payloads
+- **End-to-end tests** (`tests/e2e/`): Test with real MCP server and Garmin API (requires valid credentials). Only run with `-m e2e`.
 
 ## Reinstalling from local path
 
-If you are working from a local checkout or fork:
+From the root of your local checkout or fork:
 
 ```bash
-uv tool install --python 3.12 --force C:\Users\aresd\Desktop\programacion\garmin_mcp
+uv tool install --python 3.12 --force .
 ```
+
+
+### Pool swimming workouts
+
+Read `workout://templates/swim-pool` for a 1000 m workout in a 25 m pool,
+including warmup, drill rounds, repeated main intervals, timed rests and cooldown.
+`workout://reference/structure` documents stroke/equipment IDs, distance units and
+open (`lap.button`) rests. Set `poolLength` and `poolLengthUnit` on the workout;
+Garmin discards segment-level pool length.
+
+`create_swim_workout` accepts a name, DTO steps, pool length in meters and an
+optional **absolute** `css_seconds_per_100m` pace. For example, 120 means 2:00/100 m
+and serializes as a `pace.zone` speed of 0.833333 m/s, not a device-relative CSS
+offset. The typed library model's default swim sport ID is overridden explicitly.
+
+Before scheduling, fetch the workout and call `validate_workout_structure` with
+`expected_distance_m`. Distance/rest totals expand nested repeat groups and remain
+separate from Garmin's estimated distance. Open steps and distance steps without
+pace targets prevent a complete duration estimate. Trailing rests are warnings,
+not automatic failures. The tool does not infer intended distance from the name.
+
+Pool fields were reported verified by the contributor in Garmin Connect. This
+port has mocked MCP and unit coverage; an attempted new live round-trip returned
+connector errors, so device receipt and the new wrapper's live round-trip are
+not claimed as verified.

@@ -2,8 +2,13 @@
 Data management functions for Garmin Connect MCP Server
 """
 import json
+import math
 import datetime
 from typing import Any, Dict, List, Optional, Union
+
+from garmin_mcp.ids import validate_date
+from garmin_mcp.local_time import resolve_local_time
+from garmin_mcp.write_errors import WriteTracker
 
 # The garmin_client will be set by the main file
 garmin_client = None
@@ -36,24 +41,48 @@ def register_tools(app):
     ) -> str:
         """Add body composition data
         
+        Times without an offset use GARMIN_TZ (IANA name) if set,
+        otherwise UTC. Supply an offset or GARMIN_TZ for the user's local time.
+
         Args:
-            date: Date in YYYY-MM-DD format
+            date: Date (YYYY-MM-DD, recorded at 12:00 in GARMIN_TZ or UTC) or timestamp
+                (YYYY-MM-DDTHH:MM[:SS], optionally with a UTC offset)
             weight: Weight in kg
             percent_fat: Body fat percentage
             percent_hydration: Hydration percentage
-            visceral_fat_mass: Visceral fat mass
-            bone_mass: Bone mass
-            muscle_mass: Muscle mass
-            basal_met: Basal metabolic rate
-            active_met: Active metabolic rate
+            visceral_fat_mass: Visceral fat mass in kg (not grams)
+            bone_mass: Bone mass in kg (not grams)
+            muscle_mass: Muscle mass in kg (not grams)
+            basal_met: Basal metabolic rate in kcal/day
+            active_met: Active metabolic rate in kcal/day
             physique_rating: Physique rating
             metabolic_age: Metabolic age
             visceral_fat_rating: Visceral fat rating
             bmi: Body Mass Index
         """
+        tracker = WriteTracker("add_body_composition", "Error adding body composition data")
         try:
-            result = garmin_client.add_body_composition(
-                date,
+            # garminconnect 0.3.2 writes these as FIT uint16 values scaled by
+            # 100. 0xFFFF is the invalid-value sentinel, not a numeric mass.
+            for field, value in {
+                "weight": weight, "visceral_fat_mass": visceral_fat_mass,
+                "bone_mass": bone_mass, "muscle_mass": muscle_mass,
+            }.items():
+                if value is not None and (
+                    not math.isfinite(value) or not 0 <= value < 655.35
+                ):
+                    raise ValueError(
+                        f"{field} must be a finite value in kg (not grams), "
+                        "at least 0 and below 655.35 for FIT encoding"
+                    )
+            # Send an explicit UTC offset: garminconnect (>= 0.3.17) keeps an
+            # aware timestamp as-is, while a naive one would be read in the
+            # Garmin profile's zone and could be ambiguous across a DST change.
+            measured_at = resolve_local_time(date)
+            send = garmin_client.add_body_composition  # waits for the login
+            tracker.sending()
+            result = send(
+                measured_at.isoformat(timespec="seconds"),
                 weight=weight,
                 percent_fat=percent_fat,
                 percent_hydration=percent_hydration,
@@ -67,16 +96,18 @@ def register_tools(app):
                 visceral_fat_rating=visceral_fat_rating,
                 bmi=bmi
             )
+            tracker.committed()
             return json.dumps(result, indent=2)
         except Exception as e:
-            return f"Error adding body composition data: {str(e)}"
+            return tracker.error(e)
     
     @app.tool()
     async def set_blood_pressure(
         systolic: int,
         diastolic: int,
         pulse: int,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        timestamp: Optional[str] = None
     ) -> str:
         """Set blood pressure values
         
@@ -85,14 +116,26 @@ def register_tools(app):
             diastolic: Diastolic pressure (bottom number)
             pulse: Pulse rate
             notes: Optional notes
+            timestamp: When the reading was taken, as YYYY-MM-DDTHH:MM[:SS]
+                with an optional UTC offset. Without an offset, GARMIN_TZ is
+                used if set, otherwise UTC. Defaults to now in that zone.
         """
+        tracker = WriteTracker("set_blood_pressure", "Error setting blood pressure values")
         try:
-            result = garmin_client.set_blood_pressure(
-                systolic, diastolic, pulse, notes=notes
+            measured_at = resolve_local_time(timestamp)
+            # garminconnect keeps the offset-aware wall time as local and
+            # converts it to GMT itself.
+            send = garmin_client.set_blood_pressure  # waits for the login
+            tracker.sending()
+            result = send(
+                systolic, diastolic, pulse,
+                timestamp=measured_at.isoformat(timespec="seconds"),
+                notes=notes,
             )
+            tracker.committed()
             return json.dumps(result, indent=2)
         except Exception as e:
-            return f"Error setting blood pressure values: {str(e)}"
+            return tracker.error(e)
     
     @app.tool()
     async def add_hydration_data(
@@ -107,14 +150,19 @@ def register_tools(app):
             cdate: Date in YYYY-MM-DD format
             timestamp: Timestamp in YYYY-MM-DDThh:mm:ss.sss format
         """
+        tracker = WriteTracker("add_hydration_data", "Error adding hydration data")
         try:
-            result = garmin_client.add_hydration_data(
+            validate_date(cdate, "cdate")
+            send = garmin_client.add_hydration_data  # waits for the login
+            tracker.sending()
+            result = send(
                 value_in_ml=value_in_ml,
                 cdate=cdate,
                 timestamp=timestamp
             )
+            tracker.committed()
             return json.dumps(result, indent=2)
         except Exception as e:
-            return f"Error adding hydration data: {str(e)}"
+            return tracker.error(e)
 
     return app

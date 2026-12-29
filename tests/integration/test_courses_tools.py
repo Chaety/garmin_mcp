@@ -1,11 +1,13 @@
 """
 Integration tests for the courses module MCP tools.
 
-Covers get_courses, get_course_details, download_course_gpx, upload_course, and delete_course
-using FastMCP integration with a mocked Garmin client. No real Garmin account or network access is used.
+Covers get_courses, get_course_details, download_course_gpx, upload_course,
+delete_course, and set_course_privacy using FastMCP integration with a mocked
+Garmin client. No real Garmin account or network access is used.
 """
 import json
 import os
+import xml.etree.ElementTree as ET
 
 import pytest
 from mcp.server.fastmcp import FastMCP
@@ -120,6 +122,74 @@ async def test_get_course_details_success(app_with_courses, mock_garmin_client):
 
 
 @pytest.mark.asyncio
+async def test_get_course_details_preserves_explicit_zero_metrics(
+    app_with_courses, mock_garmin_client
+):
+    """Explicit zero metrics must not fall through to stale legacy fields."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 780,
+        "courseName": "Single Point",
+        "distanceInMeters": 0.0,
+        "distanceMeter": 123.0,
+        "elevationGainInMeters": 0.0,
+        "elevationGainMeter": 4.0,
+        "elevationLossInMeters": 0.0,
+        "elevationLossMeter": 5.0,
+        "coursePoints": [],
+        "geoPoints": [{"latitude": 52.1, "longitude": 20.9}],
+    }
+
+    result = await app_with_courses.call_tool("get_course_details", {"course_id": 780})
+
+    data = json.loads(_result_text(result))
+    assert data["distance_m"] == 0.0
+    assert data["elevation_gain_m"] == 0.0
+    assert data["elevation_loss_m"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_get_course_details_treats_null_course_points_as_empty(
+    app_with_courses, mock_garmin_client
+):
+    """A course with no waypoints still returns its valid geo-point count."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 778,
+        "courseName": "Track Only",
+        "coursePoints": None,
+        "geoPoints": [
+            {"latitude": 52.1, "longitude": 20.9},
+            {"latitude": 52.2, "longitude": 21.0},
+        ],
+    }
+
+    result = await app_with_courses.call_tool("get_course_details", {"course_id": 778})
+
+    data = json.loads(_result_text(result))
+    assert data["waypoints_count"] == 0
+    assert data["waypoints"] == []
+    assert data["geo_points_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_get_course_details_treats_null_geo_points_as_empty(
+    app_with_courses, mock_garmin_client
+):
+    """A course with no route points reports zero geo points cleanly."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 779,
+        "courseName": "Metadata Only",
+        "coursePoints": None,
+        "geoPoints": None,
+    }
+
+    result = await app_with_courses.call_tool("get_course_details", {"course_id": 779})
+
+    data = json.loads(_result_text(result))
+    assert data["waypoints_count"] == 0
+    assert data["geo_points_count"] == 0
+
+
+@pytest.mark.asyncio
 async def test_get_course_details_error_is_caught(app_with_courses, mock_garmin_client):
     """Client error in get_course_details is caught cleanly."""
     mock_garmin_client.client.connectapi.side_effect = Exception("Not found")
@@ -130,6 +200,30 @@ async def test_get_course_details_error_is_caught(app_with_courses, mock_garmin_
 
 
 # --- download_course_gpx ---------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_expands_small_numbers_to_decimal(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """GPX 1.1 lat/lon/elevation are xsd:decimal, which excludes exponents."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseName": "Near the equator and prime meridian",
+        "geoPoints": [{"latitude": 0.00005, "longitude": -0.00005, "elevation": 0.000001}],
+        "coursePoints": [{"lat": -0.00000001, "lon": 0.00000001}],
+    }
+    path = tmp_path / "small_numbers.gpx"
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 888, "output_path": str(path)}
+    )
+    assert json.loads(_result_text(result))["status"] == "success"
+    ns = {"gpx": "http://www.topografix.com/GPX/1/1"}
+    root = ET.parse(path).getroot()
+    waypoint = root.find("gpx:wpt", ns)
+    point = root.find("gpx:trk/gpx:trkseg/gpx:trkpt", ns)
+    assert waypoint.attrib == {"lat": "-0.00000001", "lon": "0.00000001"}
+    assert point.attrib == {"lat": "0.00005", "lon": "-0.00005"}
+    assert point.find("gpx:ele", ns).text == "0.000001"
+
 
 @pytest.mark.asyncio
 async def test_download_course_gpx_success(app_with_courses, mock_garmin_client, tmp_path):
@@ -169,6 +263,120 @@ async def test_download_course_gpx_success(app_with_courses, mock_garmin_client,
 
 
 @pytest.mark.asyncio
+async def test_download_course_gpx_escapes_xml_special_characters(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """Names containing &, < or > still produce well-formed GPX."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 891,
+        "courseName": "Rock & Roll <Loop>",
+        "geoPoints": [
+            {"latitude": 46.1, "longitude": 8.1, "elevation": 1200.0},
+            {"latitude": 46.2, "longitude": 8.2, "elevation": 1400.0},
+        ],
+        "coursePoints": [
+            {"name": "Café & Water", "pointType": "WATER", "lat": 46.2, "lon": 8.2}
+        ],
+    }
+    out_file = tmp_path / "rock_and_roll.gpx"
+
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 891, "output_path": str(out_file)}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "success"
+    assert data["name"] == "Rock & Roll <Loop>"
+
+    ns = {"gpx": "http://www.topografix.com/GPX/1/1"}
+    root = ET.parse(out_file).getroot()
+    assert root.find("gpx:metadata/gpx:name", ns).text == "Rock & Roll <Loop>"
+    assert root.find("gpx:trk/gpx:name", ns).text == "Rock & Roll <Loop>"
+    assert root.find("gpx:wpt/gpx:name", ns).text == "Café & Water"
+    assert root.find("gpx:wpt/gpx:type", ns).text == "WATER"
+    assert len(root.findall("gpx:trk/gpx:trkseg/gpx:trkpt", ns)) == 2
+
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_null_course_name_uses_default(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """A null courseName falls back to a default instead of writing 'None'."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 892,
+        "courseName": None,
+        "geoPoints": [{"latitude": 46.1, "longitude": 8.1, "elevation": None}],
+        "coursePoints": [{"name": None, "pointType": None, "lat": 46.1, "lon": 8.1}],
+    }
+    out_file = tmp_path / "unnamed.gpx"
+
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 892, "output_path": str(out_file)}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["name"] == "Garmin Course 892"
+    content = out_file.read_text(encoding="utf-8")
+    assert "None" not in content
+
+    ns = {"gpx": "http://www.topografix.com/GPX/1/1"}
+    root = ET.fromstring(content)
+    assert root.find("gpx:metadata/gpx:name", ns).text == "Garmin Course 892"
+    assert root.find("gpx:wpt/gpx:name", ns).text == "Waypoint"
+    assert root.find("gpx:wpt/gpx:type", ns).text == "GENERIC"
+
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_preserves_track_when_course_points_are_null(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """Null waypoints do not prevent exporting the valid track."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 889,
+        "courseName": "Track Only",
+        "geoPoints": [
+            {"latitude": 46.1, "longitude": 8.1, "elevation": 1200.0},
+            {"latitude": 46.2, "longitude": 8.2, "elevation": 1400.0},
+        ],
+        "coursePoints": None,
+    }
+    out_file = str(tmp_path / "track_only.gpx")
+
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 889, "output_path": out_file}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "success"
+    assert data["waypoints_count"] == 0
+    assert data["track_points_count"] == 2
+    assert "<trkpt lat='46.1' lon='8.1'><ele>1200.0</ele></trkpt>" in (
+        open(out_file, encoding="utf-8").read()
+    )
+
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_reports_null_geo_points_without_writing(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """Null geo points are reported as missing route data, not iterated."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 890,
+        "courseName": "Metadata Only",
+        "geoPoints": None,
+        "coursePoints": None,
+    }
+    out_file = tmp_path / "metadata_only.gpx"
+
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 890, "output_path": str(out_file)}
+    )
+
+    assert "Error: course 890 not found or missing geoPoints" in _result_text(result)
+    assert not out_file.exists()
+
+
+@pytest.mark.asyncio
 async def test_download_course_gpx_missing_course(app_with_courses, mock_garmin_client):
     """Missing course surfaces a clean error message."""
     mock_garmin_client.client.connectapi.return_value = {}
@@ -176,6 +384,73 @@ async def test_download_course_gpx_missing_course(app_with_courses, mock_garmin_
     result = await app_with_courses.call_tool("download_course_gpx", {"course_id": 404})
 
     assert "Error: course 404 not found" in _result_text(result)
+
+
+_TRACK_ONLY_COURSE = {
+    "courseId": 893,
+    "courseName": "Track Only",
+    "geoPoints": [{"latitude": 46.1, "longitude": 8.1, "elevation": 1200.0}],
+    "coursePoints": None,
+}
+
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_rejects_non_gpx_output_file(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """A non-.gpx file path is rejected and the existing file is left untouched."""
+    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
+    target = tmp_path / "x" / ".zshrc"
+    target.parent.mkdir()
+    target.write_text("export PATH=/usr/bin\n")
+
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 893, "output_path": str(target)}
+    )
+
+    assert "output_path must be a directory or a .gpx file" in _result_text(result)
+    assert target.read_text() == "export PATH=/usr/bin\n"
+    mock_garmin_client.client.connectapi.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_accepts_gpx_output_file(
+    app_with_courses, mock_garmin_client, tmp_path
+):
+    """A file path ending in .gpx (any case) is written as given."""
+    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
+    target = tmp_path / "Route.GPX"
+
+    result = await app_with_courses.call_tool(
+        "download_course_gpx", {"course_id": 893, "output_path": str(target)}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["gpx_path"] == str(target)
+    assert ET.parse(target).getroot().tag == "{http://www.topografix.com/GPX/1/1}gpx"
+
+
+@pytest.mark.asyncio
+async def test_download_course_gpx_defaults_to_configured_download_dir(
+    app_with_courses, mock_garmin_client, tmp_path, monkeypatch
+):
+    """Without output_path, the set_fit_download_dir directory is used."""
+    mock_garmin_client.client.connectapi.return_value = dict(_TRACK_ONLY_COURSE)
+    download_dir = tmp_path / "downloads"
+    config_path = tmp_path / "fit_config.json"
+    config_path.write_text(json.dumps({"download_dir": str(download_dir)}))
+    monkeypatch.setenv("GARMIN_FIT_CONFIG", str(config_path))
+    monkeypatch.delenv("GARMIN_FIT_DOWNLOAD_DIR", raising=False)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = await app_with_courses.call_tool("download_course_gpx", {"course_id": 893})
+
+    data = json.loads(_result_text(result))
+    assert data["gpx_path"] == str(download_dir / "893.gpx")
+    assert (download_dir / "893.gpx").is_file()
+    assert not (cwd / "courses").exists()
 
 
 # --- upload_course --------------------------------------------------------
@@ -268,16 +543,86 @@ async def test_upload_course_success(app_with_courses, mock_garmin_client, tmp_p
     assert create_call.args[1] == "/course-service/course"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "activity_type,type_id",
+    [
+        ("running", 1),
+        ("cycling", 2),
+        ("hiking", 3),
+        ("walking", 9),
+        ("mountain_biking", 5),
+        ("trail_running", 6),
+        ("road_biking", 10),
+        ("gravel_cycling", 143),
+    ],
+)
+async def test_upload_course_posts_garmin_activity_type_id(
+    app_with_courses, mock_garmin_client, tmp_path, activity_type, type_id
+):
+    """Each supported activity_type maps to Garmin's real activity typeId."""
+    gpx_file = tmp_path / "route.gpx"
+    gpx_file.write_text("<gpx><trk><trkseg></trkseg></trk></gpx>")
+
+    mock_garmin_client.client.post.side_effect = [
+        {
+            "courseName": "Route",
+            "geoPoints": [
+                {"latitude": 40.0, "longitude": -105.0, "elevation": 1600.0},
+                {"latitude": 40.01, "longitude": -105.01, "elevation": 1610.0},
+            ],
+        },
+        {"courseId": 1000, "courseName": "Route", "activityTypePk": type_id},
+    ]
+
+    result = await app_with_courses.call_tool(
+        "upload_course",
+        {"gpx_path": str(gpx_file), "activity_type": activity_type},
+    )
+
+    assert json.loads(_result_text(result))["status"] == "success"
+    create_call = mock_garmin_client.client.post.call_args_list[1]
+    assert create_call.kwargs["json"]["activityTypePk"] == type_id
+
+
 # --- delete_course --------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_delete_course_success(app_with_courses, mock_garmin_client):
-    """delete_course hits the right endpoint and reports success."""
+async def test_delete_course_requires_confirmation(app_with_courses, mock_garmin_client):
+    """delete_course returns a preview and deletes nothing unless confirm=true."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 555,
+        "courseName": "River Loop",
+        "distanceMeter": 10250.5,
+        "activityType": {"typeKey": "running"},
+    }
+
     result = await app_with_courses.call_tool("delete_course", {"course_id": 555})
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "needs_confirmation"
+    assert data["course"]["name"] == "River Loop"
+    assert data["course"]["distance_m"] == 10250.5
+    mock_garmin_client.client.connectapi.assert_called_once_with("/course-service/course/555")
+    mock_garmin_client.client.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_course_success(app_with_courses, mock_garmin_client):
+    """delete_course with confirm=true hits the right endpoint and reports success."""
+    mock_garmin_client.client.connectapi.return_value = {
+        "courseId": 555,
+        "courseName": "River Loop",
+    }
+
+    result = await app_with_courses.call_tool(
+        "delete_course", {"course_id": 555, "confirm": True}
+    )
 
     data = json.loads(_result_text(result))
     assert data["status"] == "success"
     assert data["course_id"] == 555
+    assert data["course"]["name"] == "River Loop"
     mock_garmin_client.client.delete.assert_called_once_with(
         "connectapi", "/course-service/course/555"
     )
@@ -286,11 +631,166 @@ async def test_delete_course_success(app_with_courses, mock_garmin_client):
 @pytest.mark.asyncio
 async def test_delete_course_error_is_caught(app_with_courses, mock_garmin_client):
     """A client error is surfaced as a clean message, not a traceback."""
+    mock_garmin_client.client.connectapi.return_value = {"courseId": 555}
     mock_garmin_client.client.delete.side_effect = Exception("nope")
 
-    result = await app_with_courses.call_tool("delete_course", {"course_id": 555})
+    result = await app_with_courses.call_tool(
+        "delete_course", {"course_id": 555, "confirm": True}
+    )
 
     assert "Error deleting course" in _result_text(result)
+
+
+# --- set_course_privacy ---------------------------------------------------
+
+
+def _course_record(rule_pk):
+    return {
+        "courseId": 555,
+        "courseName": "River Loop",
+        "rulePK": rule_pk,
+        "distanceMeter": 10250.5,
+        "geoPoints": [{"latitude": 40.0, "longitude": -105.0}],
+        "coursePoints": [{"name": "Aid station"}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_success_checks_put_body(
+    app_with_courses, mock_garmin_client
+):
+    """A confirmed change PUTs the full record back with only rulePK changed."""
+    mock_garmin_client.client.domain = "garmin.com"
+    mock_garmin_client.client.connectapi.side_effect = [
+        _course_record(2),
+        _course_record(1),
+    ]
+
+    result = await app_with_courses.call_tool(
+        "set_course_privacy",
+        {"course_id": 555, "visibility": "public", "confirm": True},
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "success"
+    assert data["visibility_before"] == "private"
+    assert data["visibility"] == "public"
+    assert data["rule_pk"] == 1
+    assert data["waypoints_count"] == 1
+    mock_garmin_client.client.put.assert_called_once()
+    put_call = mock_garmin_client.client.put.call_args
+    assert put_call.args == ("connectapi", "/course-service/course/555")
+    assert put_call.kwargs["api"] is True
+    body = put_call.kwargs["json"]
+    assert body["rulePK"] == 1
+    # Track and course points survive the write-back untouched.
+    assert body["geoPoints"] == [{"latitude": 40.0, "longitude": -105.0}]
+    assert body["coursePoints"] == [{"name": "Aid station"}]
+    assert body["courseName"] == "River Loop"
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_public_needs_confirmation(
+    app_with_courses, mock_garmin_client
+):
+    """Going public without confirm=true previews and writes nothing."""
+    mock_garmin_client.client.connectapi.return_value = _course_record(2)
+
+    result = await app_with_courses.call_tool(
+        "set_course_privacy", {"course_id": 555, "visibility": "public"}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "needs_confirmation"
+    assert data["visibility_before"] == "private"
+    assert data["visibility_requested"] == "public"
+    mock_garmin_client.client.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_already_requested_visibility(
+    app_with_courses, mock_garmin_client
+):
+    """Already private: success with no write."""
+    mock_garmin_client.client.connectapi.return_value = _course_record(2)
+
+    result = await app_with_courses.call_tool(
+        "set_course_privacy", {"course_id": 555, "visibility": "private"}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "success"
+    assert data["visibility"] == "private"
+    assert "already private" in data["message"]
+    mock_garmin_client.client.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_unknown_visibility(
+    app_with_courses, mock_garmin_client
+):
+    """Unknown values (including untested "group") are rejected up front."""
+    for visibility in ("friends", "group"):
+        result = await app_with_courses.call_tool(
+            "set_course_privacy", {"course_id": 555, "visibility": visibility}
+        )
+        text = _result_text(result)
+        assert f"unknown visibility '{visibility}'" in text
+        assert "Supported: public, private." in text
+    mock_garmin_client.client.connectapi.assert_not_called()
+    mock_garmin_client.client.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_course_not_found(
+    app_with_courses, mock_garmin_client
+):
+    """An empty record means the course does not exist."""
+    mock_garmin_client.client.connectapi.return_value = {}
+
+    result = await app_with_courses.call_tool(
+        "set_course_privacy", {"course_id": 999, "visibility": "private"}
+    )
+
+    assert "course 999 not found" in _result_text(result)
+    mock_garmin_client.client.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_read_back_mismatch(
+    app_with_courses, mock_garmin_client
+):
+    """If the read-back rulePK did not change, report an error, not success."""
+    mock_garmin_client.client.connectapi.side_effect = [
+        _course_record(1),
+        _course_record(1),
+    ]
+
+    result = await app_with_courses.call_tool(
+        "set_course_privacy", {"course_id": 555, "visibility": "private"}
+    )
+
+    data = json.loads(_result_text(result))
+    assert data["status"] == "error"
+    assert data["visibility_requested"] == "private"
+    assert data["rule_pk_before"] == 1
+    assert data["rule_pk_after"] == 1
+    mock_garmin_client.client.put.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_set_course_privacy_api_error_is_caught(
+    app_with_courses, mock_garmin_client
+):
+    """A client error is surfaced as a clean message, not a traceback."""
+    mock_garmin_client.client.connectapi.side_effect = Exception("boom")
+
+    result = await app_with_courses.call_tool(
+        "set_course_privacy", {"course_id": 555, "visibility": "private"}
+    )
+
+    assert "Error setting course privacy: boom" in _result_text(result)
+    mock_garmin_client.client.put.assert_not_called()
 
 
 # --- pure helpers ---------------------------------------------------------
